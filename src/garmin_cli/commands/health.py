@@ -171,6 +171,13 @@ def vo2max(date_range: str = typer.Argument("today")):
     )
 
 
+@health_app.command()
+@command_output
+def settings():
+    """User profile settings (units, formats, time zone)."""
+    return client.load_client().get_userprofile_settings()
+
+
 @health_app.command(name="hr-zones")
 @command_output
 def hr_zones():
