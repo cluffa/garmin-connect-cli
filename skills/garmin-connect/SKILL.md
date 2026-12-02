@@ -1,6 +1,6 @@
 ---
 name: garmin-connect
-version: 0.4.0
+version: 0.4.1
 description: >
   Use this skill whenever the user asks about Garmin Connect data — retrieving
   activities, health metrics, sleep, steps, heart rate, body battery, HRV,
@@ -370,7 +370,10 @@ garmin event delete <id>
 
 Events are always stored PRIVATE by Garmin. `--distance` takes `--unit
 meter|kilometer|mile` (default kilometer); `--goal-time` is `MM:SS` or
-`H:MM:SS`; `--primary` marks the primary/training event.
+`H:MM:SS`; `--primary` marks the primary/training event. For races measured
+by time rather than distance (e.g. a fixed-duration lap race), use
+`--duration H:MM:SS` instead of `--distance` — the two are mutually
+exclusive, and such events project `duration_s` instead of `distance_m`.
 
 ### `api` — Raw Connect API Access
 

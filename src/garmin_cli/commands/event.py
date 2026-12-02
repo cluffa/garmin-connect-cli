@@ -19,6 +19,7 @@ _UNIT_METERS = {"meter": 1.0, "kilometer": 1000.0, "mile": 1609.344}
 def project_event(e: dict) -> dict:
     """Slim one stored calendar event to stable fields."""
     target = e.get("completionTarget") or {}
+    target_is_time = target.get("unitType") == "time"
     when = e.get("eventTimeLocal") or {}
     custom = e.get("eventCustomization") or {}
     goal = custom.get("customGoal") or {}
@@ -33,7 +34,8 @@ def project_event(e: dict) -> dict:
         "location": e.get("location"),
         "url": e.get("url"),
         "note": e.get("note"),
-        "distance_m": target.get("value"),
+        "distance_m": None if target_is_time else target.get("value"),
+        "duration_s": target.get("value") if target_is_time else None,
         "goal_time_s": goal.get("value"),
         "primary": custom.get("isPrimaryEvent"),
         "privacy": (e.get("eventPrivacy") or {}).get("label"),
@@ -92,6 +94,12 @@ def create(
     note: str = typer.Option(None, "--note"),
     distance: float = typer.Option(None, "--distance", help="Event distance in --unit."),
     unit: str = typer.Option("kilometer", "--unit", help="meter | kilometer | mile."),
+    duration: str = typer.Option(
+        None,
+        "--duration",
+        help="Time-based race target, e.g. 8:00:00, for races measured by time "
+        "rather than distance (mutually exclusive with --distance).",
+    ),
     goal_time: str = typer.Option(None, "--goal-time", help="Goal time, e.g. 1:45:00 or 25:00."),
     primary: bool = typer.Option(False, "--primary", help="Mark as the primary event."),
 ):
@@ -100,6 +108,8 @@ def create(
         raise UsageError(f"unit must be one of {sorted(_UNIT_METERS)}")
     if start_time and not time_zone:
         raise UsageError("--start needs --tz (IANA zone, e.g. America/New_York)")
+    if distance is not None and duration:
+        raise UsageError("--distance and --duration are mutually exclusive")
 
     payload: dict[str, Any] = {
         "eventName": name,
@@ -122,10 +132,16 @@ def create(
             "unit": "meter",
             "unitType": "distance",
         }
+    if duration:
+        payload["completionTarget"] = {
+            "value": _parse_hms(duration),
+            "unit": "second",
+            "unitType": "time",
+        }
     customization: dict[str, Any] = {}
     if goal_time:
         customization["customGoal"] = {
-            "value": _parse_goal_time(goal_time),
+            "value": _parse_hms(goal_time),
             "unit": "second",
             "unitType": "time",
         }
@@ -138,17 +154,17 @@ def create(
     return _project(client.api_request("POST", "/calendar-service/event", json=payload))
 
 
-def _parse_goal_time(text: str) -> float:
+def _parse_hms(text: str) -> float:
     parts = text.strip().split(":")
     try:
         nums = [float(p) for p in parts]
     except ValueError:
-        raise UsageError(f"goal time must be H:MM:SS or MM:SS, got {text!r}") from None
+        raise UsageError(f"time must be H:MM:SS or MM:SS, got {text!r}") from None
     if len(nums) == 2:
         return nums[0] * 60 + nums[1]
     if len(nums) == 3:
         return nums[0] * 3600 + nums[1] * 60 + nums[2]
-    raise UsageError(f"goal time must be H:MM:SS or MM:SS, got {text!r}")
+    raise UsageError(f"time must be H:MM:SS or MM:SS, got {text!r}")
 
 
 @event_app.command()

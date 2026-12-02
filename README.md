@@ -233,7 +233,7 @@ deliberately.
 |---------|-------------|
 | `event list [--range A:B]` | Calendar events, optionally within a date range |
 | `event get <id>` | One event |
-| `event create --name N --date D [--type running] [--start HH:MM --tz Zone] [--distance 5 --unit kilometer] [--goal-time 25:00] [--location L] [--primary]` | Create an event (stored PRIVATE by Garmin) |
+| `event create --name N --date D [--type running] [--start HH:MM --tz Zone] [--distance 5 --unit kilometer] [--duration 8:00:00] [--goal-time 25:00] [--location L] [--primary]` | Create an event (stored PRIVATE by Garmin); `--duration` sets a time-based race target instead of a distance |
 | `event delete <id>` | Delete an event |
 
 ### `api` — Raw Connect API access
