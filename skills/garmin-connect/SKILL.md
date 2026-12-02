@@ -1,14 +1,16 @@
 ---
 name: garmin-connect
-version: 0.3.0
+version: 0.4.0
 description: >
   Use this skill whenever the user asks about Garmin Connect data — retrieving
   activities, health metrics, sleep, steps, heart rate, body battery, HRV,
   stress, training status, readiness, personal records, badges, workouts,
-  or any fitness data from Garmin. Also trigger when the user mentions
+  race predictions, calendar events (races), or challenges, or any fitness
+  data from Garmin. Also trigger when the user mentions
   "garmin", "garmin connect", "garmin-cli", "my run today", "how did I sleep",
   "what's my vo2max", "create a workout", "schedule a run", "download my
-  activity", or similar fitness-tracking queries. This skill should be
+  activity", "add a race to my calendar", "join a challenge", or similar
+  fitness-tracking queries. This skill should be
   consulted BEFORE running any garmin CLI commands so the agent knows the
   available commands, output formats, and error-handling patterns.
 ---
@@ -128,7 +130,7 @@ Every command returns JSON on stdout (or stderr for errors). Use `jq` to
 extract what you need:
 
 ```bash
-garmin activity list | jq '.data[:3] | .[] | {name: .activityName, date: .startTimeLocal}'
+garmin activity list | jq '.data[:3] | .[] | {name, date: .start_local, type}'
 ```
 
 ### Use json-pretty for human display
@@ -183,11 +185,25 @@ garmin activity list
 garmin activity list --limit 10
 garmin activity list --type running
 garmin activity list --miles          # distances in miles, pace/mi
+garmin activity list --range -30d:today --miles --limit 1000   # date-range fetch
 garmin --full activity list           # raw API payload
 
-# Get one activity's details
+# Slim list fields are snake_case: id, name, type, start_local, duration_s,
+# distance_mi (or distance_km), pace, avg_hr, max_hr, te_label, hr_zones_s
+# (seconds in HR zones 1-5), training_load, aerobic_te.
+
+# Get one activity's details (adds rpe/feel self-eval when recorded)
 garmin activity get <activity_id>
+garmin activity get <activity_id> --samples   # + time-series detail samples
 garmin --full activity get <activity_id>
+
+# The structured workout that was run (plan steps + targets)
+garmin activity workout <activity_id>
+
+# Coaching analysis computed locally from the FIT file: plan vs execution
+# per step, rep-by-rep interval stats, even splits, aerobic drift,
+# time in zones, RPE/feel
+garmin activity analyze <activity_id> --miles
 
 # Lap/split data with mile paces, HR, cadence, stride, power
 garmin activity splits <activity_id>
@@ -230,6 +246,14 @@ garmin health weight -30d:today
 # Weekly aggregates — 52 weeks in a single request
 garmin health weekly-steps
 garmin health weekly-stress --weeks 12
+
+# Newer metrics
+garmin health respiration -7d:today   # breaths/min summary per day
+garmin health spo2 -7d:today         # blood-oxygen summary per day
+garmin health resting-hr -28d:today   # daily resting HR, one request
+garmin health vo2max -28d:today       # VO2max per day, one request
+garmin health hr-zones                # zone bands per sport profile
+garmin health settings                # profile settings (units, tz)
 ```
 
 **Prefer a range over a loop.** Never shell-loop day by day; pass the range
@@ -242,7 +266,7 @@ results filling your context.
 range-capable Garmin endpoints — one request, whatever the span, and the
 payload comes back as the API returns it.
 
-`heart-rate`, `sleep`, `hrv`, and `stress` have no upstream range endpoint,
+`heart-rate`, `sleep`, `hrv`, `stress`, `respiration`, and `spo2` have no upstream range endpoint,
 so a range costs **one request per day**. For these:
 
 - A **single date** returns that day's payload directly (a dict).
@@ -273,6 +297,10 @@ garmin stats readiness -14d:today         # one entry per day
 garmin stats records             # personal records
 garmin stats progress -30d today # progress between two dates
 garmin stats weekly              # weekly running volume breakdown
+garmin stats race-predictions    # Garmin's 5K/10K/half/marathon predictions
+garmin stats endurance -7d:today # endurance score
+garmin stats hill-score -7d:today
+garmin stats lactate-threshold   # latest running LT (HR/speed/power)
 ```
 
 `training-status` and `readiness` are single-date upstream, so they follow
@@ -320,10 +348,40 @@ garmin workout schema
 ```bash
 garmin badge earned --limit 10
 garmin badge in-progress
-garmin badge available --start 0 --limit 20
-garmin badge adhoc --start 0 --limit 20
-garmin badge challenges
+garmin badge available --start 1 --limit 20
+garmin badge adhoc --start 1 --limit 20
+garmin badge challenges          # completed
+garmin badge joined              # joined, not yet completed
+garmin badge virtual             # expeditions in progress
+garmin badge virtual-available   # expeditions open to join (one active per group)
+garmin badge join <uuid>         # join by UUID from a list command
+garmin badge leave <uuid>        # leave by UUID
 ```
+
+### `event` — Calendar Events (Races)
+
+```bash
+garmin event list                          # all calendar events
+garmin event list --range 2027-01-01:2027-12-31
+garmin event get <id>
+garmin event create --name "Spring 5K" --date 2027-03-06 --type running   --start 09:00 --tz America/New_York --distance 5 --goal-time 25:00   --location "Richwood, OH"
+garmin event delete <id>
+```
+
+Events are always stored PRIVATE by Garmin. `--distance` takes `--unit
+meter|kilometer|mile` (default kilometer); `--goal-time` is `MM:SS` or
+`H:MM:SS`; `--primary` marks the primary/training event.
+
+### `api` — Raw Connect API Access
+
+```bash
+garmin api get /userprofile-service/userprofile/settings
+garmin api get /badgechallenge-service/virtualChallenge/available --param start=1 --param limit=10
+garmin api post /some-service/path --json '{"key": "value"}'
+garmin api delete /some-service/path/123
+```
+
+The escape hatch for endpoints without a dedicated command.
 
 ### `capabilities` — Agent Discovery
 
@@ -385,9 +443,13 @@ garmin health weekly-steps | jq '.data[] | {week: .calendarDate, steps: .totalSt
 ### "What's my VO₂ max?"
 
 ```bash
-# Download the FIT file for a recent run and extract physiological metrics
-garmin activity download <recent_run_id> --format-file json --out - | \
-  jq '.physiological_metrics_mesgs[0] | {vo2max_ml_kg_min: (.metmax * 3.5 / 65536), performance_condition}'
+garmin health vo2max -7d:today | jq '.data'
+```
+
+### "When is my next race?"
+
+```bash
+garmin event list | jq '.data | sort_by(.date) | .[0]'
 ```
 
 ### "Create a workout for me"

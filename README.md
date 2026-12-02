@@ -14,6 +14,11 @@ pipelines, or other tools — without screen-scraping or fragile text parsing.
   projections
 - Bundled [Claude Code skill](skills/garmin-connect/SKILL.md) — teaches AI
   agents how to use this CLI, versioned in lockstep with it
+- Full Connect API surface via the `garminconnect` library: activities with
+  coaching analysis, health metrics (sleep, HRV, stress, Body Battery,
+  respiration, SpO2, VO2max, HR zones, race predictions), workouts with
+  scheduling, calendar events (races), and challenge join/leave — several of
+  these are not available through Garmin's official Personal API at all
 
 ## Setup
 
@@ -141,8 +146,11 @@ Provide exactly one source; `UsageError` is raised otherwise.
 |---------|-------------|
 | `activity list` | Recent activities (slim; use `--full` for raw) |
 | `activity list --limit 50 --type running` | Filtered list |
-| `activity list --miles` | List activities with distances in miles and pace per mile |
-| `activity get <id>` | One activity's details (slim) |
+| `activity list --range -30d:today --miles` | Activities in a date range; slim fields are snake_case (`id`, `type`, `start_local`, `duration_s`, `distance_mi`, `te_label`, `hr_zones_s`, …) |
+| `activity get <id>` | One activity's details (slim; includes `rpe`/`feel` self-eval when recorded) |
+| `activity get <id> --samples` | Details plus the time-series samples as named columns |
+| `activity workout <id>` | The structured workout run during the activity (plan steps + targets) |
+| `activity analyze <id> [--miles]` | Coaching analysis from the FIT file: plan vs execution per step, rep stats, even splits, aerobic drift, time in zones |
 | `activity download <id> --format-file tcx` | Download TCX, GPX, or FIT file |
 | `activity download <id> --format-file gpx --out race.gpx` | Download with custom output path |
 | `activity splits <id>` | Display lap/split data with mile paces, HR, and split type labels |
@@ -164,17 +172,25 @@ Note: `activity download` uses `--format-file` (values: `tcx`, `gpx`, `fit`) ins
 | `health weight [range]` | Weigh-ins over a date or range |
 | `health weekly-steps [date] [--weeks N]` | Weekly step aggregates (default 52 weeks) in one request |
 | `health weekly-stress [date] [--weeks N]` | Weekly stress aggregates (default 52 weeks) in one request |
+| `health respiration [range]` | Respiration rate summary (avg waking/sleep, high/low) |
+| `health spo2 [range]` | Blood-oxygen summary (avg, lowest, latest, sleep avg) |
+| `health resting-hr [range]` | Daily resting heart rate (one request for the range) |
+| `health vo2max [range]` | VO2max estimates per day (running + cycling) |
+| `health hr-zones` | Configured HR zones per sport profile, as explicit low/high bands |
+| `health settings` | User profile settings (units, formats, time zone) |
 
 ### Range fetching and request cost
 
 Every `health` command accepts a range, but they do not all cost the same.
 
-`steps`, `body-battery`, `weight`, `weekly-steps`, and `weekly-stress` map to
-range-capable Garmin endpoints: **one request covers the whole span**, and the
-payload is returned as the API shapes it.
+`steps`, `body-battery`, `weight`, `weekly-steps`, `weekly-stress`,
+`resting-hr`, and `vo2max` map to range-capable Garmin endpoints: **one
+request covers the whole span**, and the payload is returned as the API
+shapes it.
 
-`heart-rate`, `sleep`, `hrv`, and `stress` — plus `stats readiness` and
-`stats training-status` — have no upstream range endpoint, so a range is
+`heart-rate`, `sleep`, `hrv`, `stress`, `respiration`, and `spo2` — plus
+`stats readiness`, `stats training-status`, `stats endurance`, and
+`stats hill-score` — have no upstream range endpoint, so a range is
 **one request per day**. The loop lives in the CLI rather than in the caller,
 which keeps the request count identical but collapses N results into one
 JSON array. For these commands:
@@ -206,6 +222,28 @@ deliberately.
 | `stats records` | Personal records |
 | `stats progress <start> <end>` | Progress summary between two dates |
 | `stats weekly` | Weekly running volume: total miles, previous week, 4-week avg, longest run, run count |
+| `stats race-predictions` | Garmin's race predictions (5K/10K/half/marathon) — Connect API only; the official Personal API 404s these |
+| `stats endurance [range]` | Endurance score |
+| `stats hill-score [range]` | Hill score |
+| `stats lactate-threshold` | Latest running lactate threshold |
+
+### `event` — Calendar events (races)
+
+| Command | Description |
+|---------|-------------|
+| `event list [--range A:B]` | Calendar events, optionally within a date range |
+| `event get <id>` | One event |
+| `event create --name N --date D [--type running] [--start HH:MM --tz Zone] [--distance 5 --unit kilometer] [--goal-time 25:00] [--location L] [--primary]` | Create an event (stored PRIVATE by Garmin) |
+| `event delete <id>` | Delete an event |
+
+### `api` — Raw Connect API access
+
+| Command | Description |
+|---------|-------------|
+| `api get <path> [--param k=v]` | GET any Connect API path |
+| `api post <path> --json '<body>'` | POST with a JSON body |
+| `api put <path> --json '<body>'` | PUT with a JSON body |
+| `api delete <path>` | DELETE any path |
 
 ### `badge` — Badges and challenges
 
@@ -215,7 +253,12 @@ deliberately.
 | `badge in-progress` | Badges currently in progress |
 | `badge available [--start N] [--limit N]` | Available badge challenges |
 | `badge adhoc [--start N] [--limit N]` | Ad-hoc challenges |
-| `badge challenges [--start N] [--limit N]` | All badge challenges |
+| `badge challenges [--start N] [--limit N]` | Completed badge challenges |
+| `badge joined [--limit N]` | Badge challenges joined, not yet completed |
+| `badge virtual [--limit N]` | Virtual challenges (expeditions) in progress |
+| `badge virtual-available [--limit N]` | Expeditions available to join (one active per group) |
+| `badge join <uuid>` | Join a challenge (web app's optIn endpoint) |
+| `badge leave <uuid>` | Leave a challenge (optOut endpoint) |
 
 ### `capabilities` — Agent discovery
 
