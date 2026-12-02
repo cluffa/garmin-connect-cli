@@ -10,9 +10,13 @@ import typer
 from garmin_fit_sdk import Decoder, Stream
 from garminconnect import Garmin
 
-from garmin_cli import client
+from garmin_cli import client, state
+from garmin_cli.coaching import Context, api_steps, workout_view
+from garmin_cli.dates import parse_range
+from garmin_cli.fit_decode import analysis_from_download, decode_fit, fit_from_download
 from garmin_cli.output import UsageError, command_output
-from garmin_cli.projections import project
+from garmin_cli.projections import project, project_activity_samples
+from garmin_cli.series import MAX_RANGE_DAYS
 
 activity_app = typer.Typer(help="Retrieve activities.", no_args_is_help=True)
 
@@ -134,21 +138,125 @@ def list_(
     limit: int = typer.Option(20, "--limit"),
     start: int = typer.Option(0, "--start"),
     activity_type: str = typer.Option(None, "--type"),
+    range_spec: str = typer.Option(
+        None, "--range", help="Only activities in this date range, e.g. -30d:today."
+    ),
+    max_days: int = typer.Option(
+        MAX_RANGE_DAYS,
+        "--max-days",
+        help="Cap on the --range span in days.",
+    ),
     miles: bool = typer.Option(
         False, "--miles", "-m", help="Show distance in miles and pace per mile."
     ),
 ):
     """List recent activities (slim by default)."""
-    data = client.load_client().get_activities(start, limit, activity_type)
+    garmin = client.load_client()
+    if range_spec:
+        start_date, end_date = parse_range(range_spec)
+        span = (end_date - start_date).days + 1
+        if span > max_days:
+            raise UsageError(
+                f"range spans {span} days, over the {max_days}-day limit; "
+                "narrow the range or raise --max-days deliberately."
+            )
+        data = garmin.get_activities_by_date(
+            start_date.isoformat(), end_date.isoformat(), activity_type
+        )
+        data = data[start : start + limit]
+    else:
+        data = garmin.get_activities(start, limit, activity_type)
     return project("activity_list", data, miles=miles)
 
 
 @activity_app.command()
 @command_output
-def get(activity_id: str = typer.Argument(...)):
-    """Get one activity's details (slim by default)."""
-    data = client.load_client().get_activity(activity_id)
-    return project("activity", data)
+def get(
+    activity_id: str = typer.Argument(...),
+    miles: bool = typer.Option(
+        False, "--miles", "-m", help="Show distance in miles and pace per mile."
+    ),
+    samples: bool = typer.Option(
+        False, "--samples", help="Include time-series detail samples (one extra request)."
+    ),
+):
+    """Get one activity's details (slim by default; includes rpe/feel)."""
+    garmin = client.load_client()
+    data = garmin.get_activity(activity_id)
+    if state.full:
+        return data
+    projected = project("activity", data, miles=miles)
+    if samples:
+        details = garmin.get_activity_details(activity_id)
+        projected["samples"] = project_activity_samples(details or {})
+    return projected
+
+
+@activity_app.command()
+@command_output
+def analyze(
+    activity_id: str = typer.Argument(...),
+    miles: bool = typer.Option(
+        False, "--miles", "-m", help="Distances in miles, pace per mile, splits per mile."
+    ),
+):
+    """Coaching analysis from the activity's FIT file.
+
+    Plan vs execution per workout step, rep-by-rep interval stats,
+    even splits, aerobic drift, time in zones, RPE/feel — all computed
+    locally from the downloaded original file.
+    """
+    raw = client.load_client().download_activity(
+        activity_id, Garmin.ActivityDownloadFormat.ORIGINAL
+    )
+    out_id = int(activity_id) if activity_id.isdigit() else activity_id
+    if state.full:
+        original = fit_from_download(raw)
+        return {
+            "id": out_id,
+            "file": original.name,
+            "messages": decode_fit(original.content),
+        }
+    return {"id": out_id, **analysis_from_download(raw, miles=miles)}
+
+
+@activity_app.command()
+@command_output
+def workout(
+    activity_id: str = typer.Argument(...),
+    miles: bool = typer.Option(
+        False, "--miles", "-m", help="Distances in miles, pace per mile."
+    ),
+):
+    """The structured workout run during an activity (plan steps/targets).
+
+    Empty list when the activity wasn't a structured workout.
+    """
+    workouts = client.api_request(
+        "GET", f"/activity-service/activity/{activity_id}/workouts"
+    )
+    if state.full:
+        return workouts
+    ctx = Context()
+    return {
+        "id": int(activity_id) if activity_id.isdigit() else activity_id,
+        "workouts": [
+            {
+                "index": w.get("index"),
+                "created_utc": w.get("timeCreated"),
+                **workout_view(
+                    w.get("workoutName"),
+                    None,
+                    w.get("sport"),
+                    api_steps(w.get("steps") or []),
+                    ctx,
+                    miles,
+                ),
+            }
+            for w in workouts or []
+            if isinstance(w, dict)
+        ],
+    }
 
 
 @activity_app.command()

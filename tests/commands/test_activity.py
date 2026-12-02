@@ -152,12 +152,12 @@ def test_list_with_start(monkeypatch):
 
 
 def test_list_miles_adds_pace_and_distance_mi(monkeypatch):
-    """--miles computes distance_mi and pace_per_mi in slim projection."""
+    """--miles renames the distance key to distance_mi in the projection."""
     monkeypatch.setattr(client, "load_client", lambda: FakeClient())
     result = runner.invoke(app, ["activity", "list", "--miles"])
     data = json.loads(result.stdout)["data"]
     assert "distance_mi" in data[0]
-    assert "pace_per_mi" in data[0]
+    assert "pace" in data[0]
 
 
 def test_list_miles_short_flag(monkeypatch):
@@ -177,7 +177,7 @@ def test_get_is_slim(monkeypatch):
     result = runner.invoke(app, ["activity", "get", "1"])
     assert result.exit_code == 0
     data = json.loads(result.stdout)["data"]
-    assert data["activityId"] == 1
+    assert data["id"] == 1
     assert "ownerId" not in data
 
 

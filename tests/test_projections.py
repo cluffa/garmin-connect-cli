@@ -37,28 +37,31 @@ def test_slim_activity_includes_training_effect_keys():
     """Training effect fields are part of the slim projection."""
     raw = {
         "activityId": 2,
-        "trainingEffect": 3.5,
+        "aerobicTrainingEffect": 3.5,
         "anaerobicTrainingEffect": 1.2,
         "trainingEffectLabel": "TEMPO",
     }
     slim = slim_activity(raw)
-    assert slim["trainingEffect"] == 3.5
-    assert slim["anaerobicTrainingEffect"] == 1.2
-    assert slim["trainingEffectLabel"] == "TEMPO"
+    assert slim["aerobic_te"] == 3.5
+    assert slim["anaerobic_te"] == 1.2
+    assert slim["te_label"] == "tempo"
 
 
 def test_slim_activity_drops_noise():
     slim = slim_activity(RAW)
     assert "ownerId" not in slim
     assert "deviceId" not in slim
-    assert slim["activityId"] == 1
-    assert slim["averageHR"] == 150
+    assert slim["id"] == 1
+    assert slim["avg_hr"] == 150
     assert slim["calories"] == 320
 
 
-def test_slim_activity_omits_missing_keys():
+def test_slim_activity_missing_keys_project_to_none():
     slim = slim_activity({"activityId": 1, "activityName": "Test"})
-    assert slim == {"activityId": 1, "activityName": "Test"}
+    assert slim["id"] == 1
+    assert slim["name"] == "Test"
+    assert slim["distance_km"] is None
+    assert slim["hr_zones_s"] is None
 
 
 # ── project dispatcher ─────────────────────────────────────────
@@ -80,7 +83,7 @@ def test_project_activity_list():
     out = project("activity_list", [RAW, RAW])
     assert len(out) == 2
     assert "ownerId" not in out[0]
-    assert out[0]["activityId"] == 1
+    assert out[0]["id"] == 1
 
 
 def test_unknown_kind_passthrough():
@@ -98,14 +101,38 @@ def test_project_non_dict_passthrough():
 
 
 def test_project_activity():
+    # RAW has no summaryDTO, so it projects through the summary shape.
     out = project_activity(RAW)
     assert "ownerId" not in out
-    assert out["activityId"] == 1
-    assert out["averageSpeed"] == 3.3
+    assert out["id"] == 1
+    assert out["pace"] == "5:03/km"
 
 
 def test_project_activity_empty():
-    assert project_activity({}) == {}
+    out = project_activity({})
+    assert out["id"] is None
+
+
+def test_project_activity_detail_reads_summary_dto():
+    raw = {
+        "activityId": 7,
+        "activityName": "Race",
+        "activityTypeDTO": {"typeKey": "running"},
+        "summaryDTO": {
+            "startTimeLocal": "2026-07-15 06:00",
+            "distance": 5000.0,
+            "duration": 1326.0,
+            "averageSpeed": 3.77,
+            "directWorkoutRpe": 90,
+            "directWorkoutFeel": 75,
+            "trainingEffectLabel": "VO2MAX",
+        },
+    }
+    out = project_activity(raw)
+    assert out["id"] == 7
+    assert out["rpe"] == 9.0
+    assert out["feel"] == "strong"
+    assert out["te_label"] == "vo2max"
 
 
 # ── project_activity_list ──────────────────────────────────────
@@ -125,45 +152,45 @@ def test_project_activity_list_empty():
 
 
 def test_project_activity_list_miles_computes_distance_and_pace():
-    """Miles mode adds distance_mi and pace_per_mi to each activity."""
+    """Miles mode renames the distance key and paces per mile."""
     out = project_activity_list([RAW], miles=True)
     act = out[0]
     # 5000 m → 3.10686… mi → rounded to 3.11
     assert act["distance_mi"] == pytest.approx(3.11, abs=0.01)
-    # 1500 s / 3.10686 mi = 482.78 s/mi → 8:02
-    assert act["pace_per_mi"] == "8:02"
+    # 1609.344 / 3.3 m/s = 487.7 s/mi → 8:08/mi
+    assert act["pace"] == "8:08/mi"
 
 
 def test_project_activity_list_miles_zero_distance():
-    """Zero distance yields distance_mi=0 and pace_per_mi=None."""
+    """Zero distance yields distance_mi=0.0 and pace=None (no speed)."""
     raw = {"activityId": 3, "distance": 0, "duration": 0}
     out = project_activity_list([raw], miles=True)
     assert out[0]["distance_mi"] == 0.0
-    assert out[0]["pace_per_mi"] is None
+    assert out[0]["pace"] is None
 
 
 def test_project_activity_list_miles_missing_distance():
-    """Missing distance yields distance_mi=0 and pace_per_mi=None."""
+    """Missing distance stays None rather than fabricating a zero."""
     raw = {"activityId": 4}
     out = project_activity_list([raw], miles=True)
-    assert out[0]["distance_mi"] == 0.0
-    assert out[0]["pace_per_mi"] is None
+    assert out[0]["distance_mi"] is None
+    assert out[0]["pace"] is None
 
 
-def test_project_activity_list_miles_no_duration():
-    """When duration is missing, pace_per_mi is None."""
+def test_project_activity_list_miles_no_speed():
+    """Pace derives from average speed; without it, pace is None."""
     raw = {"activityId": 5, "distance": 1609.34}
     out = project_activity_list([raw], miles=True)
     assert out[0]["distance_mi"] == pytest.approx(1.0)
-    assert out[0]["pace_per_mi"] is None
+    assert out[0]["pace"] is None
 
 
 def test_project_activity_list_miles_zero_duration():
-    """Zero duration still yields pace_per_mi=None."""
+    """Zero duration and no speed still yields pace=None."""
     raw = {"activityId": 6, "distance": 5000, "duration": 0}
     out = project_activity_list([raw], miles=True)
     assert out[0]["distance_mi"] > 0
-    assert out[0]["pace_per_mi"] is None
+    assert out[0]["pace"] is None
 
 
 # ── project_weekly_volume ──────────────────────────────────────

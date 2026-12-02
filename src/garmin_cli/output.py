@@ -1,9 +1,25 @@
 import functools
 import json
+import math
 import sys
+from typing import Any
+
 import toon
 
 from garmin_cli import state
+
+
+def round_or_none(value: Any, digits: int = 2) -> float | None:
+    """Round *value* to *digits*, or return None for missing/non-finite input."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return round(f, digits)
 
 
 class CliError(Exception):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from garminconnect import Garmin
 
-from garmin_cli.output import AuthError
+from garmin_cli.output import ApiError, AuthError
 
 # Token store used by the Garmin Workout Pipeline MCP server
 # (https://github.com/cluffa/Garmin-Workout-Pipeline). Sharing this directory
@@ -79,6 +79,27 @@ def load_client(factory=Garmin):
             f"no valid token; run `garmin auth login` ({e})"
         ) from None
     return garmin
+
+
+def api_request(method: str, path: str, **kwargs):
+    """Raw Connect API request for endpoints garminconnect doesn't wrap.
+
+    Returns the parsed JSON body, or ``None`` for an empty body.
+    Raises :class:`ApiError` on HTTP errors. Used by the event and
+    challenge-write commands, whose endpoints the library doesn't cover.
+    """
+    garmin = load_client()
+    resp = garmin.client.request(method, "connectapi", path, **kwargs)
+    status = getattr(resp, "status_code", 200)
+    if status >= 400:
+        raise ApiError(f"{method} {path} failed with HTTP {status}")
+    body = getattr(resp, "content", b"")
+    if not body:
+        return None
+    try:
+        return resp.json()
+    except ValueError:
+        return None
 
 
 def do_login(prompt_mfa, factory=Garmin) -> None:

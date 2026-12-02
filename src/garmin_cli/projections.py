@@ -3,69 +3,193 @@ from __future__ import annotations
 from typing import Any
 
 from garmin_cli import state
+from garmin_cli.output import round_or_none
 
-# ── Keys for each projection kind ──────────────────────────────
+# ── Shared unit helpers (ported from the official-API CLI) ─────
 
-_ACTIVITY_KEYS = [
-    "activityId",
-    "activityName",
-    "startTimeLocal",
-    "activityType",
-    "distance",
-    "duration",
-    "averageHR",
-    "maxHR",
-    "averageSpeed",
-    "calories",
-    "trainingEffect",
-    "anaerobicTrainingEffect",
-    "trainingEffectLabel",
-]
+M_PER_MI = 1609.344
+FEEL = {0: "very_weak", 25: "weak", 50: "normal", 75: "strong", 100: "very_strong"}
+
+
+def distance(meters: Any, miles: bool) -> float | None:
+    """Meters -> miles or km (2 dp), preserving None."""
+    m = round_or_none(meters, 3)
+    if m is None:
+        return None
+    return round(m / M_PER_MI, 2) if miles else round(m / 1000, 2)
+
+
+def pace(speed_mps: Any, miles: bool) -> str | None:
+    """m/s -> ``"m:ss/mi"`` or ``"m:ss/km"``; None for missing/zero speed."""
+    v = round_or_none(speed_mps, 6)
+    if not v or v <= 0:
+        return None
+    secs = round((M_PER_MI if miles else 1000) / v)
+    return f"{secs // 60}:{secs % 60:02d}/{'mi' if miles else 'km'}"
+
+# ── Activity projections (ported from the official-API CLI) ────
+#
+# Snake_case shapes with stable field names — the contract the
+# coaching pipeline consumes (id, type, start_local, duration_s,
+# distance_mi, te_label, hr_zones_s, rpe, feel). ``--full`` bypasses
+# all projections and returns the raw payload.
 
 _METERS_PER_MILE = 1609.34
 
 
-def slim_activity(a: dict) -> dict:
-    """Return only the well-known keys present in *a*."""
-    return {k: a[k] for k in _ACTIVITY_KEYS if k in a}
+def _dig(d: Any, path: str) -> Any:
+    cur = d
+    for part in path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+    return cur
 
 
-# ── Public per-kind projection helpers ─────────────────────────
+def _lower(value: Any) -> str | None:
+    return value.lower() if isinstance(value, str) else None
 
 
-def project_activity(activity: dict) -> dict:
-    """Slim an activity dict to essential fields."""
-    return slim_activity(activity)
+def _rpe(value: Any) -> float | None:
+    """Garmin stores self-reported RPE as 10-100; the athlete picked 1-10."""
+    v = round_or_none(value, 1)
+    return round(v / 10, 1) if v is not None else None
+
+
+def _feel(value: Any) -> str | None:
+    """Self-reported workout feel, stored as 0/25/50/75/100."""
+    v = round_or_none(value, 0)
+    return FEEL.get(int(v), str(int(v))) if v is not None else None
+
+
+def _hr_zone_seconds(a: dict) -> list[float] | None:
+    """Activity-search time in HR zones 1-5, in seconds."""
+    zones = [round_or_none(a.get(f"hrTimeInZone_{i}"), 0) for i in range(1, 6)]
+    return [z or 0 for z in zones] if any(z is not None for z in zones) else None
+
+
+def slim_activity(a: dict, miles: bool = False) -> dict:
+    """Project one activity-search item to the slim summary shape."""
+    unit = "mi" if miles else "km"
+    return {
+        "id": a.get("activityId"),
+        "name": a.get("activityName"),
+        "type": _dig(a, "activityType.typeKey"),
+        "start_local": a.get("startTimeLocal"),
+        "duration_s": round_or_none(a.get("duration"), 1),
+        "moving_s": round_or_none(a.get("movingDuration"), 1),
+        f"distance_{unit}": distance(a.get("distance"), miles),
+        "pace": pace(a.get("averageSpeed"), miles),
+        "avg_hr": round_or_none(a.get("averageHR"), 0),
+        "max_hr": round_or_none(a.get("maxHR"), 0),
+        "calories": round_or_none(a.get("calories"), 0),
+        "elevation_gain_m": round_or_none(a.get("elevationGain"), 1),
+        "training_load": round_or_none(a.get("activityTrainingLoad"), 1),
+        "aerobic_te": round_or_none(a.get("aerobicTrainingEffect"), 1),
+        "anaerobic_te": round_or_none(a.get("anaerobicTrainingEffect"), 1),
+        "te_label": _lower(a.get("trainingEffectLabel")),
+        "avg_cadence_spm": round_or_none(
+            a.get("averageRunningCadenceInStepsPerMinute"), 0
+        ),
+        "hr_zones_s": _hr_zone_seconds(a),
+    }
 
 
 def project_activity_list(activities: list[dict], miles: bool = False) -> list[dict]:
-    """Slim every activity in a list.
+    """Slim every activity in a list to the summary shape."""
+    return [slim_activity(a, miles=miles) for a in activities]
 
-    When *miles* is ``True``, each activity dict gains two computed
-    fields: ``distance_mi`` (float, rounded to 2 dp) and
-    ``pace_per_mi`` (``"mm:ss"`` string or ``None`` when there is no
-    distance or duration).
+
+def _split_summaries(rows: Any) -> list[dict]:
+    if not isinstance(rows, list):
+        return []
+    return [
+        {
+            "type": _lower(r.get("splitType")),
+            "count": r.get("noOfSplits"),
+            "distance_m": round_or_none(r.get("distance"), 1),
+            "duration_s": round_or_none(r.get("duration"), 1),
+        }
+        for r in rows
+        if isinstance(r, dict)
+    ]
+
+
+def project_activity(activity: dict, miles: bool = False) -> dict:
+    """Project one activity detail payload (``summaryDTO`` shape).
+
+    Falls back to the summary projection when the payload is a bare
+    search item without a ``summaryDTO``.
     """
-    result: list[dict] = []
-    for a in activities:
-        slim = slim_activity(a)
-        if miles:
-            dist_m = a.get("distance")
-            dur_s = a.get("duration")
-            if dist_m is not None and dist_m > 0:
-                slim["distance_mi"] = round(dist_m / _METERS_PER_MILE, 2)
-                if dur_s is not None and dur_s > 0:
-                    pace_sec = dur_s / (dist_m / _METERS_PER_MILE)
-                    mins = int(pace_sec // 60)
-                    secs = int(pace_sec % 60)
-                    slim["pace_per_mi"] = f"{mins}:{secs:02d}"
-                else:
-                    slim["pace_per_mi"] = None
-            else:
-                slim["distance_mi"] = 0.0
-                slim["pace_per_mi"] = None
-        result.append(slim)
-    return result
+    s = activity.get("summaryDTO")
+    if not isinstance(s, dict):
+        return slim_activity(activity, miles=miles)
+    unit = "mi" if miles else "km"
+    stride = round_or_none(s.get("strideLength"), 2)
+    return {
+        "id": activity.get("activityId"),
+        "name": activity.get("activityName"),
+        "type": _dig(activity, "activityTypeDTO.typeKey"),
+        "location": activity.get("locationName"),
+        "start_local": s.get("startTimeLocal"),
+        "start_gmt": s.get("startTimeGMT"),
+        "duration_s": round_or_none(s.get("duration"), 1),
+        "moving_s": round_or_none(s.get("movingDuration"), 1),
+        "elapsed_s": round_or_none(s.get("elapsedDuration"), 1),
+        f"distance_{unit}": distance(s.get("distance"), miles),
+        "pace": pace(s.get("averageSpeed"), miles),
+        "avg_speed_mps": round_or_none(s.get("averageSpeed"), 3),
+        "avg_hr": round_or_none(s.get("averageHR"), 0),
+        "max_hr": round_or_none(s.get("maxHR"), 0),
+        "avg_power": round_or_none(s.get("averagePower"), 0),
+        "normalized_power": round_or_none(s.get("normalizedPower"), 0),
+        "calories": round_or_none(s.get("calories"), 0),
+        "elevation_gain_m": round_or_none(s.get("elevationGain"), 1),
+        "elevation_loss_m": round_or_none(s.get("elevationLoss"), 1),
+        "aerobic_te": round_or_none(s.get("trainingEffect"), 1),
+        "anaerobic_te": round_or_none(s.get("anaerobicTrainingEffect"), 1),
+        "te_label": _lower(s.get("trainingEffectLabel")),
+        "aerobic_te_message": _lower(s.get("aerobicTrainingEffectMessage")),
+        "anaerobic_te_message": _lower(s.get("anaerobicTrainingEffectMessage")),
+        "training_load": round_or_none(s.get("activityTrainingLoad"), 1),
+        "rpe": _rpe(s.get("directWorkoutRpe")),
+        "feel": _feel(s.get("directWorkoutFeel")),
+        "compliance_score": s.get("directWorkoutComplianceScore"),
+        "gap_pace": pace(s.get("avgGradeAdjustedSpeed"), miles),
+        "avg_cadence_spm": round_or_none(s.get("averageRunCadence"), 0),
+        "stride_length_m": round(stride / 100, 2) if stride is not None else None,
+        "gct_ms": round_or_none(s.get("groundContactTime"), 0),
+        "vertical_oscillation_cm": round_or_none(s.get("verticalOscillation"), 1),
+        "vertical_ratio_pct": round_or_none(s.get("verticalRatio"), 1),
+        "intensity_min": {
+            "moderate": s.get("moderateIntensityMinutes"),
+            "vigorous": s.get("vigorousIntensityMinutes"),
+        },
+        "body_battery_change": s.get("differenceBodyBattery"),
+        "stamina_start_pct": round_or_none(s.get("beginPotentialStamina"), 0),
+        "stamina_end_pct": round_or_none(s.get("endPotentialStamina"), 0),
+        "split_summaries": _split_summaries(activity.get("splitSummaries")),
+        "lap_count": _dig(activity, "metadataDTO.lapCount"),
+        "file_format": _dig(activity, "metadataDTO.fileFormat.formatKey"),
+        "device_manufacturer": _dig(activity, "metadataDTO.manufacturer"),
+    }
+
+
+def project_activity_samples(details: dict) -> dict:
+    """Turn a details payload's index-addressed metric rows into named columns."""
+    descriptors = details.get("metricDescriptors") or []
+    keys = [
+        d.get("key")
+        for d in sorted(descriptors, key=lambda d: d.get("metricsIndex", 0))
+        if isinstance(d, dict)
+    ]
+    rows = []
+    for row in details.get("activityDetailMetrics") or []:
+        values = row.get("metrics") or []
+        rows.append(
+            {k: (values[i] if i < len(values) else None) for i, k in enumerate(keys)}
+        )
+    return {"metrics": keys, "count": len(rows), "samples": rows}
 
 
 def project_sleep(sleep: dict) -> dict:
@@ -544,7 +668,7 @@ def project(kind: str, payload: Any, miles: bool = False) -> Any:
         return payload
 
     if kind == "activity" and isinstance(payload, dict):
-        return project_activity(payload)
+        return project_activity(payload, miles=miles)
     if kind == "activity_list" and isinstance(payload, list):
         return project_activity_list(payload, miles=miles)
     if kind == "sleep" and isinstance(payload, dict):
