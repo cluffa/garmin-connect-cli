@@ -5,6 +5,7 @@ from garmin_cli.commands.activity import activity_app
 from garmin_cli.commands.api import api_app
 from garmin_cli.commands.auth import auth_app
 from garmin_cli.commands.badge import badge_app
+from garmin_cli.commands.event import event_app
 from garmin_cli.commands.health import health_app
 from garmin_cli.commands.meta import register as register_meta
 from garmin_cli.commands.stats import stats_app
@@ -33,6 +34,7 @@ app.add_typer(activity_app, name="activity")
 app.add_typer(api_app, name="api")
 app.add_typer(auth_app, name="auth")
 app.add_typer(badge_app, name="badge")
+app.add_typer(event_app, name="event")
 app.add_typer(health_app, name="health")
 app.add_typer(stats_app, name="stats")
 app.add_typer(workout_app, name="workout")
