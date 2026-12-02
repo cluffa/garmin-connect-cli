@@ -67,6 +67,56 @@ def records():
     return project("records", client.load_client().get_personal_record())
 
 
+@stats_app.command(name="race-predictions")
+@command_output
+def race_predictions():
+    """Garmin race predictions (5K / 10K / half / marathon) for today.
+
+    Served by the Connect API; the official Personal API 404s these.
+    Predictions are context, not a pacing source.
+    """
+    return project(
+        "race_predictions", client.load_client().get_race_predictions()
+    )
+
+
+@stats_app.command()
+@command_output
+def endurance(
+    date_range: str = typer.Argument("today"),
+    max_days: int = _MAX_DAYS_OPT,
+):
+    """Endurance score for a date or range."""
+    return day_series(
+        "endurance",
+        lambda d: client.load_client().get_endurance_score(d),
+        date_range,
+        max_days,
+    )
+
+
+@stats_app.command(name="hill-score")
+@command_output
+def hill_score(
+    date_range: str = typer.Argument("today"),
+    max_days: int = _MAX_DAYS_OPT,
+):
+    """Hill score for a date or range."""
+    return day_series(
+        "hill_score",
+        lambda d: client.load_client().get_hill_score(d),
+        date_range,
+        max_days,
+    )
+
+
+@stats_app.command(name="lactate-threshold")
+@command_output
+def lactate_threshold():
+    """Latest running lactate threshold (HR, speed, power when present)."""
+    return client.load_client().get_lactate_threshold()
+
+
 @stats_app.command()
 @command_output
 def progress(

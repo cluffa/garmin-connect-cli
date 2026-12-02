@@ -124,3 +124,59 @@ def stress(
     return day_series(
         "stress", client.load_client().get_stress_data, date_range, max_days
     )
+
+
+@health_app.command()
+@command_output
+def respiration(
+    date_range: str = typer.Argument("today"),
+    max_days: int = _MAX_DAYS_OPT,
+):
+    """Respiration rate (breaths/min) for a date or range."""
+    return day_series(
+        "respiration",
+        client.load_client().get_respiration_data,
+        date_range,
+        max_days,
+    )
+
+
+@health_app.command()
+@command_output
+def spo2(
+    date_range: str = typer.Argument("today"),
+    max_days: int = _MAX_DAYS_OPT,
+):
+    """Blood-oxygen (SpO2) summary for a date or range."""
+    return day_series(
+        "spo2", client.load_client().get_spo2_data, date_range, max_days
+    )
+
+
+@health_app.command(name="resting-hr")
+@command_output
+def resting_hr(date_range: str = typer.Argument("today")):
+    """Daily resting heart rate over a date or range (one request)."""
+    start, end = _iso_range(date_range)
+    return project("resting_hr", client.load_client().get_rhr_daily(start, end))
+
+
+@health_app.command()
+@command_output
+def vo2max(date_range: str = typer.Argument("today")):
+    """VO2max estimates over a date or range (one request)."""
+    start, end = _iso_range(date_range)
+    return project(
+        "vo2max", client.load_client().get_max_metrics_range(start, end)
+    )
+
+
+@health_app.command(name="hr-zones")
+@command_output
+def hr_zones():
+    """Configured heart-rate zones for every sport profile.
+
+    Zone bands are explicit (low/high per zone), derived from the
+    zone floors Garmin stores.
+    """
+    return project("hr_zones", client.load_client().get_heart_rate_zones())

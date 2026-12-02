@@ -377,6 +377,155 @@ def project_weekly_volume(data: dict) -> dict:
     return data
 
 
+def project_respiration(resp: dict) -> dict:
+    """Project a day's respiration payload to its summary scalars.
+
+    The raw payload carries per-minute sample arrays (tens of KB); the
+    summary values are what callers actually use.
+    """
+    result: dict[str, Any] = {}
+    mapping = [
+        ("calendarDate", "date"),
+        ("avgWakingRespirationValue", "avg_waking"),
+        ("avgSleepRespirationValue", "avg_sleep"),
+        ("highestRespirationValue", "highest"),
+        ("lowestRespirationValue", "lowest"),
+    ]
+    for src, dest in mapping:
+        val = resp.get(src)
+        if val is not None:
+            result[dest] = val
+    if not result and resp:
+        return resp
+    return result
+
+
+def project_spo2(spo2: dict) -> dict:
+    """Project a day's SpO2 payload to its summary scalars."""
+    result: dict[str, Any] = {}
+    mapping = [
+        ("calendarDate", "date"),
+        ("averageSpO2", "avg_spo2"),
+        ("lowestSpO2", "lowest_spo2"),
+        ("latestSpO2", "latest_spo2"),
+        ("avgSleepSpO2", "avg_sleep_spo2"),
+        ("lastSevenDaysAvgSpO2", "avg_7d_spo2"),
+    ]
+    for src, dest in mapping:
+        val = spo2.get(src)
+        if val is not None:
+            result[dest] = val
+    if not result and spo2:
+        return {"date": spo2.get("calendarDate"), "no_data": True}
+    return result
+
+
+def project_resting_hr(rows: list) -> list:
+    """Slim ``get_rhr_daily`` rows to ``{date, resting_hr}``."""
+    result = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        result.append(
+            {"date": row.get("calendarDate"), "resting_hr": row.get("value")}
+        )
+    return result
+
+
+def project_vo2max(entries: list) -> list:
+    """Project max-metrics entries to per-day VO2max rows.
+
+    Each entry's ``generic`` block carries the running VO2max; a
+    ``cycling`` block, when present, is projected alongside.
+    """
+    result = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        generic = entry.get("generic") or {}
+        cycling = entry.get("cycling") or {}
+        row: dict[str, Any] = {
+            "date": generic.get("calendarDate") or cycling.get("calendarDate")
+        }
+        if generic.get("vo2MaxValue") is not None:
+            row["vo2_max"] = generic["vo2MaxValue"]
+        if generic.get("vo2MaxPreciseValue") is not None:
+            row["vo2_max_precise"] = generic["vo2MaxPreciseValue"]
+        if generic.get("sport"):
+            row["sport"] = generic["sport"]
+        if generic.get("fitnessAge") is not None:
+            row["fitness_age"] = generic["fitnessAge"]
+        if cycling.get("vo2MaxValue") is not None:
+            row["cycling_vo2_max"] = cycling["vo2MaxValue"]
+        result.append(row)
+    return result
+
+
+def project_hr_zones(profiles: list) -> list:
+    """Project heart-rate zone profiles to explicit per-zone bands.
+
+    Upstream gives zone *floors* only; each zone's band is
+    ``floor[i] .. floor[i+1] - 1`` and the top zone runs to the
+    profile's max HR. Every zone dict carries ``low`` and ``high`` —
+    the shape the coaching pipeline reads (``zones[].high``).
+    """
+    result = []
+    for prof in profiles or []:
+        if not isinstance(prof, dict):
+            continue
+        floors = [prof.get(f"zone{i}Floor") for i in range(1, 6)]
+        max_hr = prof.get("maxHeartRateUsed")
+        zones = []
+        for i, low in enumerate(floors):
+            if low is None:
+                continue
+            if i + 1 < len(floors) and floors[i + 1] is not None:
+                high = floors[i + 1] - 1
+            else:
+                high = max_hr
+            zones.append({"zone": i + 1, "low": low, "high": high})
+        result.append(
+            {
+                "sport": prof.get("sport"),
+                "training_method": prof.get("trainingMethod"),
+                "max_hr": max_hr,
+                "lactate_threshold_hr": prof.get("lactateThresholdHeartRateUsed"),
+                "resting_hr": prof.get("restingHeartRateUsed"),
+                "zones": zones,
+            }
+        )
+    return result
+
+
+def _format_duration(total_seconds: float) -> str:
+    total_seconds = int(round(total_seconds))
+    h, rem = divmod(total_seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def project_race_predictions(pred: dict) -> dict:
+    """Project race predictions to seconds + display strings per distance."""
+    result: dict[str, Any] = {}
+    if pred.get("calendarDate"):
+        result["date"] = pred["calendarDate"]
+    for src, dest in [
+        ("time5K", "5k"),
+        ("time10K", "10k"),
+        ("timeHalfMarathon", "half_marathon"),
+        ("timeMarathon", "marathon"),
+    ]:
+        val = pred.get(src)
+        if val is not None:
+            result[f"{dest}_s"] = val
+            result[f"{dest}_time"] = _format_duration(val)
+    if not result and pred:
+        return pred
+    return result
+
+
 # ── Generic dispatcher (used by command infrastructure) ────────
 
 
@@ -408,6 +557,18 @@ def project(kind: str, payload: Any, miles: bool = False) -> Any:
         return project_splits(payload)
     if kind == "weekly_volume" and isinstance(payload, dict):
         return project_weekly_volume(payload)
+    if kind == "respiration" and isinstance(payload, dict):
+        return project_respiration(payload)
+    if kind == "spo2" and isinstance(payload, dict):
+        return project_spo2(payload)
+    if kind == "resting_hr" and isinstance(payload, list):
+        return project_resting_hr(payload)
+    if kind == "vo2max" and isinstance(payload, list):
+        return project_vo2max(payload)
+    if kind == "hr_zones" and isinstance(payload, list):
+        return project_hr_zones(payload)
+    if kind == "race_predictions" and isinstance(payload, dict):
+        return project_race_predictions(payload)
     # Remaining kinds (heart_rate, steps, body_battery, hrv, stress,
     # weight, readiness, records, progress) pass through raw so
     # projection functions can be added later without touching callers.

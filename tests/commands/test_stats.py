@@ -218,3 +218,51 @@ def test_training_status_range_projects_each_day(monkeypatch):
     # The training_status projection remaps currentLoad -> load.
     assert data[0]["data"]["status"] == "productive"
     assert data[0]["data"]["load"] == 420
+
+
+# ── New stats commands (race predictions / endurance / hill / LT)
+
+
+class FakeClientPredictions(FakeClient):
+    def get_race_predictions(self):
+        return {
+            "calendarDate": "2026-07-15",
+            "time5K": 1326,
+            "time10K": 2819,
+            "timeHalfMarathon": 6269,
+            "timeMarathon": 13184,
+        }
+
+    def get_endurance_score(self, cdate):
+        return {"calendarDate": cdate, "overallScore": 7000}
+
+    def get_hill_score(self, cdate):
+        return {"calendarDate": cdate, "overallScore": 42}
+
+    def get_lactate_threshold(self):
+        return {"heartRate": 171, "speed": 3.1}
+
+
+def test_race_predictions_format(monkeypatch):
+    monkeypatch.setattr(client, "load_client", lambda: FakeClientPredictions())
+    result = runner.invoke(app, ["stats", "race-predictions"])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)["data"]
+    assert data["5k_s"] == 1326
+    assert data["5k_time"] == "22:06"
+    assert data["marathon_time"] == "3:39:44"
+
+
+def test_endurance_single_date(monkeypatch):
+    monkeypatch.setattr(client, "load_client", lambda: FakeClientPredictions())
+    monkeypatch.setattr(dates, "parse_date", lambda t, today=None: date(2026, 7, 15))
+    result = runner.invoke(app, ["stats", "endurance"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["data"]["overallScore"] == 7000
+
+
+def test_lactate_threshold(monkeypatch):
+    monkeypatch.setattr(client, "load_client", lambda: FakeClientPredictions())
+    result = runner.invoke(app, ["stats", "lactate-threshold"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["data"]["heartRate"] == 171

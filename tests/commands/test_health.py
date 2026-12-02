@@ -203,3 +203,119 @@ def test_weekly_stress(monkeypatch):
     data = json.loads(result.stdout)["data"]
     assert data[0]["value"] == 31
     assert data[0]["end"] == "2026-07-15"
+
+
+# ── New metric commands (respiration / spo2 / resting-hr / vo2max / hr-zones)
+
+
+class FakeClientMetrics(FakeClient):
+    def get_respiration_data(self, cdate):
+        return {
+            "calendarDate": cdate,
+            "avgWakingRespirationValue": 13.0,
+            "avgSleepRespirationValue": 12.0,
+            "highestRespirationValue": 20.0,
+            "lowestRespirationValue": 6.0,
+            "respirationAverages": [{"ts": 1}],
+        }
+
+    def get_spo2_data(self, cdate):
+        return {
+            "calendarDate": cdate,
+            "averageSpO2": 97.0,
+            "lowestSpO2": 91.0,
+            "latestSpO2": 98.0,
+        }
+
+    def get_rhr_daily(self, start, end):
+        return [{"calendarDate": start, "value": 44.0}]
+
+    def get_max_metrics_range(self, start, end):
+        return [
+            {
+                "generic": {
+                    "calendarDate": start,
+                    "vo2MaxValue": 51.0,
+                    "vo2MaxPreciseValue": 51.4,
+                    "sport": "RUNNING",
+                },
+                "cycling": None,
+            }
+        ]
+
+    def get_heart_rate_zones(self):
+        return [
+            {
+                "sport": "DEFAULT",
+                "trainingMethod": "LACTATE_THRESHOLD",
+                "maxHeartRateUsed": 193,
+                "lactateThresholdHeartRateUsed": 171,
+                "restingHeartRateUsed": None,
+                "zone1Floor": 106,
+                "zone2Floor": 133,
+                "zone3Floor": 152,
+                "zone4Floor": 157,
+                "zone5Floor": 171,
+            }
+        ]
+
+
+def _pin_today(monkeypatch):
+    monkeypatch.setattr(dates, "parse_date", lambda t, today=None: date(2026, 7, 15))
+    monkeypatch.setattr(
+        dates,
+        "parse_range",
+        lambda t, today=None: (date(2026, 7, 15), date(2026, 7, 15)),
+    )
+
+
+def test_respiration_projects_scalars(monkeypatch):
+    monkeypatch.setattr(client, "load_client", lambda: FakeClientMetrics())
+    _pin_today(monkeypatch)
+    result = runner.invoke(app, ["health", "respiration"])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)["data"]
+    assert data["avg_waking"] == 13.0
+    assert "respirationAverages" not in data
+
+
+def test_spo2_projects_scalars(monkeypatch):
+    monkeypatch.setattr(client, "load_client", lambda: FakeClientMetrics())
+    _pin_today(monkeypatch)
+    result = runner.invoke(app, ["health", "spo2"])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)["data"]
+    assert data["avg_spo2"] == 97.0
+    assert data["lowest_spo2"] == 91.0
+
+
+def test_resting_hr_slims_rows(monkeypatch):
+    monkeypatch.setattr(client, "load_client", lambda: FakeClientMetrics())
+    _pin_today(monkeypatch)
+    result = runner.invoke(app, ["health", "resting-hr"])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)["data"]
+    assert data == [{"date": "2026-07-15", "resting_hr": 44.0}]
+
+
+def test_vo2max_projects_generic(monkeypatch):
+    monkeypatch.setattr(client, "load_client", lambda: FakeClientMetrics())
+    _pin_today(monkeypatch)
+    result = runner.invoke(app, ["health", "vo2max"])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)["data"]
+    assert data[0]["vo2_max"] == 51.0
+    assert data[0]["vo2_max_precise"] == 51.4
+
+
+def test_hr_zones_bands_from_floors(monkeypatch):
+    monkeypatch.setattr(client, "load_client", lambda: FakeClientMetrics())
+    result = runner.invoke(app, ["health", "hr-zones"])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)["data"]
+    default = data[0]
+    assert default["sport"] == "DEFAULT"
+    assert default["max_hr"] == 193
+    assert default["lactate_threshold_hr"] == 171
+    assert default["zones"][1] == {"zone": 2, "low": 133, "high": 151}
+    assert default["zones"][4] == {"zone": 5, "low": 171, "high": 193}
