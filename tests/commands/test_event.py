@@ -78,6 +78,70 @@ def test_event_create_start_needs_tz(monkeypatch):
     assert result.exit_code == 2
 
 
+TIME_EVENT = {
+    **EVENT,
+    "id": 124,
+    "eventName": "Test Timed Race",
+    "completionTarget": {"value": 28800.0, "unit": "second", "unitType": "time"},
+    "eventCustomization": {"customGoal": None, "isPrimaryEvent": False},
+}
+
+
+def _fake_api_time(store):
+    def fake(method, path, **kwargs):
+        store.append((method, path, kwargs))
+        if method == "GET" and path == "/calendar-service/events":
+            return [TIME_EVENT]
+        if method == "GET":
+            return TIME_EVENT
+        if method == "POST":
+            return {**TIME_EVENT, "id": 999}
+        return None
+
+    return fake
+
+
+def test_event_list_projects_time_target(monkeypatch):
+    calls = []
+    monkeypatch.setattr(client, "api_request", _fake_api_time(calls))
+    result = runner.invoke(app, ["event", "list"])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)["data"]
+    assert data[0]["duration_s"] == 28800.0
+    assert data[0]["distance_m"] is None
+    assert data[0]["goal_time_s"] is None
+
+
+def test_event_create_duration_builds_time_target(monkeypatch):
+    calls = []
+    monkeypatch.setattr(client, "api_request", _fake_api(calls))
+    result = runner.invoke(
+        app,
+        [
+            "event", "create", "--name", "Test Timed Race", "--date", "2027-06-12",
+            "--duration", "8:00:00",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    method, path, kwargs = calls[0]
+    assert (method, path) == ("POST", "/calendar-service/event")
+    payload = kwargs["json"]
+    assert payload["completionTarget"] == {"value": 28800.0, "unit": "second", "unitType": "time"}
+    assert "eventCustomization" not in payload
+
+
+def test_event_create_distance_and_duration_conflict(monkeypatch):
+    monkeypatch.setattr(client, "api_request", _fake_api([]))
+    result = runner.invoke(
+        app,
+        [
+            "event", "create", "--name", "X", "--date", "2027-03-06",
+            "--distance", "5", "--duration", "8:00:00",
+        ],
+    )
+    assert result.exit_code == 2
+
+
 def test_event_delete(monkeypatch):
     calls = []
     monkeypatch.setattr(client, "api_request", _fake_api(calls))
