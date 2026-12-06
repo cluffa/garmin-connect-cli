@@ -260,6 +260,15 @@ deliberately.
 | `badge join <uuid>` | Join a challenge (web app's optIn endpoint) |
 | `badge leave <uuid>` | Leave a challenge (optOut endpoint) |
 
+### `device` — Devices and sync state
+
+Garmin exposes no server-side force-sync (syncs are initiated by the device or the phone app), so this group reports sync state instead.
+
+| Command | Description |
+|---------|-------------|
+| `device list` | Registered devices: id, name, serial, firmware, registration date, status |
+| `device status` | Last sync timestamp, last-used device (last upload/download), and the pending downlink queue (messages waiting for the next sync, counted by type) |
+
 ### `capabilities` — Agent discovery
 
 ```bash

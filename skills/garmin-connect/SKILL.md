@@ -1,6 +1,6 @@
 ---
 name: garmin-connect
-version: 0.4.1
+version: 0.5.0
 description: >
   Use this skill whenever the user asks about Garmin Connect data — retrieving
   activities, health metrics, sleep, steps, heart rate, body battery, HRV,
@@ -356,6 +356,17 @@ garmin badge virtual             # expeditions in progress
 garmin badge virtual-available   # expeditions open to join (one active per group)
 garmin badge join <uuid>         # join by UUID from a list command
 garmin badge leave <uuid>        # leave by UUID
+```
+
+### `device` — Devices & Sync State
+
+No server-side force-sync exists: syncs are initiated by the device or the
+phone app (the app's button is a local Bluetooth action). This group reports
+sync state instead.
+
+```bash
+garmin device list               # registered devices (slim identity fields)
+garmin device status             # last sync, last-used device, pending downlink queue
 ```
 
 ### `event` — Calendar Events (Races)
