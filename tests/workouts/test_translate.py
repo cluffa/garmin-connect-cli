@@ -111,3 +111,19 @@ def test_summarize():
         "estimatedDurationInSecs": 600,
         "stepCount": 1,
     }
+
+
+def test_translate_lap_button_step():
+    spec = _spec(
+        '{"name":"Race","sport":"running","steps":['
+        '{"type":"interval","duration":{"lap":true},"note":"Run 1"},'
+        '{"type":"recovery","duration":{"time":"10min"}}]}'
+    )
+    workout = translate(spec)
+    d = workout.to_dict()
+    steps = d["workoutSegments"][0]["workoutSteps"]
+    assert steps[0]["endCondition"]["conditionTypeKey"] == "lap.button"
+    assert steps[0]["endCondition"]["conditionTypeId"] == 1
+    assert steps[0].get("endConditionValue") is None
+    # lap step contributes no estimated seconds; the timed step does
+    assert d["estimatedDurationInSecs"] == 600

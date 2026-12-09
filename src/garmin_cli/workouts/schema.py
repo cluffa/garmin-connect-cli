@@ -20,6 +20,7 @@ class Duration(BaseModel):
     model_config = ConfigDict(extra="forbid")
     time: str | None = None
     distance: str | None = None
+    lap: bool = False  # step ends on the lap button (no time/distance)
 
 
 class Step(BaseModel):
