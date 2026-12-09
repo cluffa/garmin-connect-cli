@@ -40,7 +40,17 @@ _TARGET_TYPE_ID = {
 _DEFAULT_SPEED = {"running": 1000 / 300, "cycling": 25000 / 3600}  # 5:00/km, 25 km/h
 
 
-def _end_condition(duration) -> tuple[dict, float]:
+def _end_condition(duration) -> tuple[dict, float | None]:
+    if duration.lap:
+        return (
+            {
+                "conditionTypeId": ConditionType.LAP_BUTTON,
+                "conditionTypeKey": "lap.button",
+                "displayOrder": 1,
+                "displayable": True,
+            },
+            None,
+        )
     if duration.time is not None:
         secs = units.parse_duration(duration.time)
         return (
@@ -63,7 +73,7 @@ def _end_condition(duration) -> tuple[dict, float]:
             },
             meters,
         )
-    raise UsageError("duration must set 'time' or 'distance'")
+    raise UsageError("duration must set 'time', 'distance', or 'lap'")
 
 
 def _target(target, sport: str) -> tuple[dict | None, float | None, float | None]:
@@ -100,6 +110,8 @@ _NO_TARGET = _target_dict("no.target")
 
 
 def _estimate_step_seconds(duration, target, sport: str) -> float:
+    if duration.lap:
+        return 0.0  # open-ended; ends on the lap button
     if duration.time is not None:
         return units.parse_duration(duration.time)
     meters = units.parse_distance(duration.distance)
