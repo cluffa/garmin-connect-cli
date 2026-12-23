@@ -1,13 +1,16 @@
-"""Connect IQ developer commands — SDK Manager auth, devices, SDKs.
+"""Connect IQ developer commands — SDK Manager auth, devices, SDKs, portal.
 
 Covers Garmin's Connect IQ developer endpoints (see ``garmin_cli.ciq``),
 which are distinct from the Garmin Connect APIs used by the rest of the
-CLI. The app-store upload itself has no API here: publishing and beta
-uploads still go through the developer dashboard web form.
+CLI. That includes the developer *portal* (apps.garmin.com): Garmin has
+no public store API and issues no token for it, so the ``portal``
+subgroup drives the portal's own session-cookie endpoints — the third
+Garmin credential, next to the Connect tokens and the CIQ OAuth token.
 """
 
 from __future__ import annotations
 
+import os
 from urllib.parse import parse_qs, urlparse
 
 import typer
@@ -108,6 +111,88 @@ def sdks():
     """List Connect IQ SDK releases and which are installed locally."""
     found = ciq.list_sdks()
     return {"sdks": found, "count": len(found)}
+
+
+portal_app = typer.Typer(
+    help="Developer portal (apps.garmin.com): store apps and version uploads.",
+    no_args_is_help=True,
+)
+ciq_app.add_typer(portal_app, name="portal")
+
+
+@portal_app.command("status")
+@command_output
+def portal_status():
+    """Show portal cookie state and, when configured, a live portal check."""
+    return ciq.portal_status()
+
+
+@portal_app.command("set-cookie")
+@command_output
+def portal_set_cookie(
+    cookie: str = typer.Option(
+        None,
+        "--cookie",
+        prompt="Paste the apps.garmin.com session cookie",
+        hide_input=True,
+        help="The portal `session` cookie (or a full Cookie header containing it). "
+        "Stored at ~/.Garmin/ConnectIQ/portal_cookie.txt (mode 600), never printed.",
+    ),
+    from_env: bool = typer.Option(
+        False,
+        "--from-env",
+        help=f"Read the cookie from the {ciq.PORTAL_COOKIE_ENV} environment variable instead.",
+    ),
+):
+    """Store the developer-portal session cookie for headless uploads.
+
+    Harvest it from a signed-in browser session: apps.garmin.com →
+    devtools → Application → Cookies → the `session` cookie value.
+    It lasts ~15 days; refresh it the same way when uploads start
+    failing with an auth error.
+    """
+    if from_env:
+        value = os.environ.get(ciq.PORTAL_COOKIE_ENV)
+        if not value:
+            raise UsageError(f"{ciq.PORTAL_COOKIE_ENV} is not set")
+        return ciq.save_portal_cookie(value)
+    return ciq.save_portal_cookie(cookie)
+
+
+@portal_app.command("clear-cookie")
+@command_output
+def portal_clear_cookie():
+    """Delete the stored portal session cookie."""
+    return ciq.clear_portal_cookie()
+
+
+@portal_app.command("apps")
+@command_output
+def portal_apps():
+    """List the developer's store apps (portal session required)."""
+    found = ciq.portal_apps()
+    return {"apps": found, "count": len(found)}
+
+
+@portal_app.command("upload")
+@command_output
+def portal_upload(
+    iq: str = typer.Option(..., "--iq", help="Path to the built .iq package."),
+    version: str = typer.Option(..., "--version", help="New version string, e.g. 1.1.0."),
+    app_id: str = typer.Option(None, "--app-id", help="Store app id (UUID from `portal apps`)."),
+    app: str = typer.Option(None, "--app", help="Store app title, e.g. Muse (exact match)."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Validate the .iq with the portal but do not publish."
+    ),
+):
+    """Publish a new version of a store app through the portal, headlessly.
+
+    Validates the package first (Garmin's signature + manifest checks);
+    nothing is published when validation fails or with --dry-run.
+    """
+    if app_id and app:
+        raise UsageError("pass only one of --app-id and --app")
+    return ciq.portal_upload(iq, version, app_id=app_id, app_name=app, dry_run=dry_run)
 
 
 @ciq_app.command("sdk-download")

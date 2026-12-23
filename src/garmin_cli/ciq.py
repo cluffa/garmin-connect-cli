@@ -372,3 +372,321 @@ def download_sdk(version: str, *, set_current: bool = False) -> dict:
         CURRENT_SDK_PATH.write_text(f"{folder}/")
         result["current"] = True
     return result
+
+
+# --------------------------------------------------------------------------
+# Developer portal (apps.garmin.com) — store apps and version uploads
+# --------------------------------------------------------------------------
+#
+# Garmin issues no API token for the developer portal: store management
+# (listing apps, publishing versions) is session-cookie only, behind
+# ``apps.garmin.com/api/ciq-developerservices`` — the same private
+# endpoints the portal website itself calls. Neither the Connect IQ OAuth
+# token above nor a Garmin Connect token is accepted there. This is
+# Garmin's fragmentation, not a CLI choice: three Garmin systems, three
+# credentials (Connect tokens, the CIQ OAuth token, and this cookie).
+#
+# Only the ``session`` cookie is needed (it is a sealed, self-contained
+# value). It lives ~15 days; when the portal starts rejecting it, harvest
+# a fresh one from a signed-in browser session. The cookie value is never
+# returned to callers — only its configured/source metadata is surfaced,
+# same rule as the token store above.
+#
+# The endpoint shapes follow the portal's own calls, as documented by the
+# open-source connect-iq-mcp project (github.com/idoo/connect-iq-mcp).
+
+PORTAL_BASE = "https://apps.garmin.com/api/ciq-developerservices"
+PORTAL_COOKIE_PATH = CIQ_DIR / "portal_cookie.txt"
+PORTAL_COOKIE_ENV = "CIQ_PORTAL_COOKIES"
+_PORTAL_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+
+_developer_id_cache: str | None = None
+
+
+def _reduce_portal_cookie(raw: str) -> str:
+    """Reduce a pasted Cookie header (or bare value) to ``session=<value>``."""
+    raw = (raw or "").strip()
+    if not raw:
+        raise UsageError("empty cookie value")
+    if "session=" in raw:
+        for part in raw.replace(";", " ").split():
+            if part.startswith("session=") and len(part) > len("session="):
+                return part
+    if "=" not in raw:
+        return "session=" + raw
+    raise UsageError("cookie value does not contain a `session` cookie")
+
+
+def save_portal_cookie(raw: str) -> dict:
+    """Store the portal session cookie (mode 600). Value is never returned."""
+    cookie = _reduce_portal_cookie(raw)
+    CIQ_DIR.mkdir(parents=True, exist_ok=True)
+    PORTAL_COOKIE_PATH.write_text(cookie)
+    try:
+        os.chmod(PORTAL_COOKIE_PATH, 0o600)
+    except OSError:
+        pass
+    return {"stored": True, "source": "file", "path": str(PORTAL_COOKIE_PATH)}
+
+
+def load_portal_cookie() -> tuple[str | None, str | None]:
+    """Return ``(cookie, source)``; the env var wins over the stored file."""
+    env_value = os.environ.get(PORTAL_COOKIE_ENV)
+    if env_value:
+        return _reduce_portal_cookie(env_value), "env"
+    try:
+        stored = PORTAL_COOKIE_PATH.read_text().strip()
+    except OSError:
+        return None, None
+    if stored:
+        return _reduce_portal_cookie(stored), "file"
+    return None, None
+
+
+def portal_cookie_status() -> dict:
+    """Whether a portal cookie is configured, and from where (never its value)."""
+    _, source = load_portal_cookie()
+    return {"configured": source is not None, "source": source}
+
+
+def clear_portal_cookie() -> dict:
+    try:
+        PORTAL_COOKIE_PATH.unlink()
+        return {"cleared": True}
+    except FileNotFoundError:
+        return {"cleared": False}
+
+
+def _portal_request(method: str, path: str, **kwargs):
+    cookie, _ = load_portal_cookie()
+    if cookie is None:
+        raise AuthError(
+            "no portal session cookie — run `garmin ciq portal set-cookie` "
+            "with the `session` cookie from a signed-in apps.garmin.com "
+            f"browser session (or set {PORTAL_COOKIE_ENV})"
+        )
+    headers = {
+        "Cookie": cookie,
+        "User-Agent": _PORTAL_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://apps.garmin.com/en-US/developer/dashboard",
+    }
+    try:
+        resp = requests.request(
+            method, PORTAL_BASE + path, headers=headers, timeout=_TIMEOUT, **kwargs
+        )
+    except requests.RequestException as exc:
+        raise ApiError(f"portal request failed: {exc}") from exc
+    if resp.status_code in (401, 403):
+        raise AuthError(
+            f"portal session rejected (HTTP {resp.status_code}) — the session "
+            "cookie lasts ~15 days; refresh it with `garmin ciq portal set-cookie`"
+        )
+    if resp.status_code != 200:
+        text = (resp.text or "")[:200]
+        if "cloudflare" in text.lower() or "challenge" in text.lower():
+            raise ApiError(
+                "portal returned a Cloudflare challenge instead of the API "
+                "response — the session cookie may be flagged or expired"
+            )
+        raise ApiError(f"portal returned HTTP {resp.status_code} for {path}: {text}")
+    if not resp.content:
+        return None
+    try:
+        return resp.json()
+    except ValueError:
+        return resp.text
+
+
+def _portal_developer_id() -> str:
+    global _developer_id_cache
+    if _developer_id_cache:
+        return _developer_id_cache
+    payload = _portal_request("GET", "/developers")
+    if isinstance(payload, list):
+        payload = payload[0] if payload else {}
+    if not isinstance(payload, dict):
+        raise ApiError(f"portal returned an unexpected developer response: {payload!r}")
+    dev_id = str(payload.get("id") or payload.get("developerId") or "")
+    if not dev_id:
+        raise ApiError(f"portal did not return a developer account: {payload!r}")
+    _developer_id_cache = dev_id
+    return dev_id
+
+
+def _portal_dev_path(suffix: str) -> str:
+    return f"/developers/{_portal_developer_id()}{suffix}"
+
+
+def portal_status() -> dict:
+    """Cookie state plus a live developer/apps check when configured."""
+    status = portal_cookie_status()
+    status = {"cookie_configured": status["configured"], "cookie_source": status["source"]}
+    if not status["cookie_configured"]:
+        return status
+    try:
+        status["developer_id"] = _portal_developer_id()
+        status["apps"] = len(portal_apps())
+        status["live_check"] = "ok"
+    except (ApiError, AuthError) as exc:
+        status["live_check"] = "failed"
+        status["detail"] = str(exc)
+    return status
+
+
+def portal_apps() -> list[dict]:
+    """The developer's store apps (all statuses), snake_case keys."""
+    payload = _portal_request(
+        "GET",
+        _portal_dev_path("/apps"),
+        params={"locale": "en", "displayOnlyApprovedApps": "false"},
+    )
+    apps = []
+    for row in payload or []:
+        apps.append(
+            {
+                "app_id": row.get("appId"),
+                "name": row.get("localizedAppName"),
+                "status": row.get("status"),
+            }
+        )
+    return apps
+
+
+def _portal_metadata_raw(app_id: str) -> dict:
+    payload = _portal_request(
+        "GET",
+        _portal_dev_path(f"/apps/{app_id}/metadata"),
+        params={"isShadowApp": "false"},
+    )
+    return payload or {}
+
+
+def _live_version(metadata: dict) -> str | None:
+    info = metadata.get("appIqFileInfoResult") or {}
+    return metadata.get("externalAppVersion") or info.get("newAppVersion")
+
+
+def _normalize_id(value: str | None) -> str:
+    return (value or "").replace("-", "").lower()
+
+
+def portal_metadata(app_id: str) -> dict:
+    """Trimmed view of one app's portal metadata."""
+    metadata = _portal_metadata_raw(app_id)
+    info = metadata.get("appIqFileInfoResult") or {}
+    return {
+        "app_id": app_id,
+        "version": _live_version(metadata),
+        "manifest_id": info.get("manifestAppId"),
+        "device_count": len(info.get("compatibleDevices") or []),
+    }
+
+
+def _iq_manifest_id(iq_bytes: bytes) -> str | None:
+    """The application id declared by the manifest inside an .iq package."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(iq_bytes)) as archive:
+            names = [n for n in archive.namelist() if n.endswith("manifest.xml")]
+            if not names:
+                return None
+            root = ElementTree.fromstring(archive.read(names[0]))
+    except (zipfile.BadZipFile, ElementTree.ParseError):
+        return None
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] == "application" and element.get("id"):
+            return element.get("id")
+    return None
+
+
+def _portal_validate_iq(app_id: str, version: str, iq_bytes: bytes, filename: str) -> dict:
+    payload = _portal_request(
+        "POST",
+        "/iqFiles/validate",
+        params={"isNewAppVersion": "true", "appVersion": version, "appId": app_id},
+        files={"appBinaryFile": (filename, iq_bytes, "application/octet-stream")},
+    )
+    return payload or {}
+
+
+def _portal_post_version(app_id: str, temp_file_id: str, version: str) -> None:
+    _portal_request(
+        "POST",
+        _portal_dev_path(f"/apps/{app_id}/version"),
+        params={"locale": "en", "juniorAppUpdate": "false"},
+        json={"tempFileId": temp_file_id, "appVersion": version},
+    )
+
+
+def portal_upload(
+    iq_path: str,
+    version: str,
+    *,
+    app_id: str | None = None,
+    app_name: str | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Validate and publish a new version of a store app, headlessly.
+
+    Mirrors the portal's own Upload New Version flow: the .iq is uploaded
+    to ``/iqFiles/validate`` (temporary; nothing public), Garmin's
+    signature and manifest checks must pass, and only then is the version
+    posted. With ``dry_run`` the flow stops after validation.
+    """
+    if app_id is None:
+        if not app_name:
+            raise UsageError("name the app with --app-id or --app (its store title)")
+        matches = [a for a in portal_apps() if (a["name"] or "").lower() == app_name.lower()]
+        if not matches:
+            known = ", ".join(sorted(a["name"] or "?" for a in portal_apps()))
+            raise UsageError(f"no store app titled {app_name!r} (apps: {known})")
+        if len(matches) > 1:
+            raise UsageError(f"multiple store apps titled {app_name!r} — use --app-id")
+        app_id = matches[0]["app_id"]
+
+    try:
+        iq_bytes = Path(iq_path).read_bytes()
+    except OSError as exc:
+        raise UsageError(f"cannot read .iq file {iq_path}: {exc}") from exc
+
+    before = _live_version(_portal_metadata_raw(app_id))
+    validation = _portal_validate_iq(app_id, version, iq_bytes, Path(iq_path).name)
+    info = validation.get("iqFileInfoResult") or {}
+    temp_file_id = validation.get("tempFileId")
+    if not temp_file_id:
+        raise ApiError("portal validation returned no tempFileId — nothing published")
+    if info.get("signatureCheckSuccessFul") is not True:
+        raise ApiError("portal signature check failed for this file — nothing published")
+    file_manifest = _iq_manifest_id(iq_bytes)
+    validated_manifest = info.get("manifestAppId")
+    if (
+        file_manifest
+        and validated_manifest
+        and _normalize_id(file_manifest) != _normalize_id(validated_manifest)
+    ):
+        raise UsageError(
+            f".iq manifest {file_manifest} does not match the validated app "
+            f"{validated_manifest} — nothing published"
+        )
+
+    result = {
+        "app_id": app_id,
+        "version": version,
+        "live_version_before": before,
+        "validated": True,
+        "manifest_id": validated_manifest or file_manifest,
+        "device_count": len(info.get("compatibleDevices") or []),
+        "published": False,
+    }
+    if dry_run:
+        result["dry_run"] = True
+        return result
+
+    _portal_post_version(app_id, temp_file_id, version)
+    after = _live_version(_portal_metadata_raw(app_id))
+    result["live_version_after"] = after
+    result["published"] = after == version
+    return result
