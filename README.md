@@ -236,6 +236,25 @@ deliberately.
 | `event create --name N --date D [--type running] [--start HH:MM --tz Zone] [--distance 5 --unit kilometer] [--duration 8:00:00] [--goal-time 25:00] [--location L] [--primary]` | Create an event (stored PRIVATE by Garmin); `--duration` sets a time-based race target instead of a distance |
 | `event delete <id>` | Delete an event |
 
+### `ciq` — Connect IQ developer tools
+
+Talks to Garmin's Connect IQ *developer* services (SDK Manager auth,
+device definitions, SDK releases) — separate from the Connect APIs above.
+The token file is shared with the SDK Manager:
+`~/.Garmin/ConnectIQ/token.json`. App upload/publishing is not covered;
+that still goes through the developer dashboard web form.
+
+| Command | Description |
+|---------|-------------|
+| `ciq auth status` | CIQ login state and token expiries (never token values) |
+| `ciq auth exchange --from-url <url>` | Exchange the SSO service ticket from the SDK Manager login redirect for a token |
+| `ciq auth refresh` | Renew the access token with the stored refresh token |
+| `ciq devices` | List downloadable device definitions (deduped by product, with part numbers) |
+| `ciq device-download <product>...` | Download device definitions into `~/.Garmin/ConnectIQ/Devices/` |
+| `ciq device-download --manifest manifest.xml` | Download every product a manifest declares |
+| `ciq sdks` | List SDK releases, marking installed/current |
+| `ciq sdk-download <version> [--set-current]` | Download an SDK into `~/.Garmin/ConnectIQ/Sdks/` |
+
 ### `api` — Raw Connect API access
 
 | Command | Description |

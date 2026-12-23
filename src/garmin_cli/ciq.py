@@ -1,0 +1,374 @@
+"""Connect IQ developer endpoints — SDK Manager auth, devices and SDKs.
+
+This module talks to Garmin's Connect IQ *developer* services, which are
+separate from Garmin Connect proper:
+
+- ``services.garmin.com/api/oauth/token`` — OAuth token service used by the
+  Connect IQ SDK Manager (client id ``CIQ_SDK_MANAGER``). Access tokens come
+  from exchanging an SSO service ticket (the browser login flow) and are
+  renewed with the refresh token.
+- ``api.gcs.garmin.com/ciq-product-onboarding`` — the device-definition
+  service behind the SDK Manager's device downloads.
+- ``developer.garmin.com/downloads/connect-iq/sdks`` — the public SDK index
+  and SDK zip downloads (no auth).
+
+The token file layout matches the one the SDK Manager (and the community
+``connect-iq-sdk-manager`` CLI) uses — ``~/.Garmin/ConnectIQ/token.json``
+with camelCase keys — so a login made by any of the tools is shared by all
+of them. Token *values* are never returned to callers of this module's
+command layer; only expiry metadata is surfaced.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from xml.etree import ElementTree
+
+import requests
+
+from garmin_cli.output import ApiError, AuthError, UsageError
+
+CIQ_DIR = Path.home() / ".Garmin" / "ConnectIQ"
+TOKEN_PATH = CIQ_DIR / "token.json"
+DEVICES_DIR = CIQ_DIR / "Devices"
+SDKS_DIR = CIQ_DIR / "Sdks"
+CURRENT_SDK_PATH = CIQ_DIR / "current-sdk.cfg"
+
+TOKEN_URL = "https://services.garmin.com/api/oauth/token"
+CLIENT_ID = "CIQ_SDK_MANAGER"
+DEVICES_URL = (
+    "https://api.gcs.garmin.com/ciq-product-onboarding/devices"
+    "?sdkManagerVersion=1.0.5"
+)
+DEVICE_DOWNLOAD_URL = (
+    "https://api.gcs.garmin.com/ciq-product-onboarding/devices/{part_number}/ciqInfo"
+)
+SDKS_URL = "https://developer.garmin.com/downloads/connect-iq/sdks/sdks.json"
+SDK_DOWNLOAD_BASE = "https://developer.garmin.com/downloads/connect-iq/sdks/"
+
+_TIMEOUT = 60
+
+
+# --------------------------------------------------------------------------
+# Token store
+# --------------------------------------------------------------------------
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _format_time(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_token() -> dict | None:
+    """Return the stored CIQ token dict, or ``None`` when not logged in."""
+    try:
+        raw = TOKEN_PATH.read_text()
+    except OSError:
+        return None
+    try:
+        token = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(token, dict) or "accessToken" not in token:
+        return None
+    return token
+
+
+def save_token(token: dict) -> None:
+    CIQ_DIR.mkdir(parents=True, exist_ok=True)
+    TOKEN_PATH.write_text(json.dumps(token))
+    try:
+        os.chmod(TOKEN_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def token_status() -> dict:
+    """Login state and expiry metadata — never token values."""
+    token = load_token()
+    if token is None:
+        return {"logged_in": False}
+    return {
+        "logged_in": True,
+        "access_token_expires_at": token.get("expiresAt"),
+        "refresh_token_expires_at": token.get("refreshTokenExpiresIn"),
+    }
+
+
+def _token_request(form: dict) -> dict:
+    """POST a grant to the CIQ token service and store the result."""
+    try:
+        resp = requests.post(TOKEN_URL, data=form, timeout=_TIMEOUT)
+    except requests.RequestException as exc:
+        raise ApiError(f"CIQ token request failed: {exc}") from exc
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = {}
+    if resp.status_code != 200 or "access_token" not in payload:
+        detail = payload.get("error_description") or payload.get("error") or resp.status_code
+        raise AuthError(f"CIQ token request rejected: {detail}")
+    now = datetime.now(timezone.utc)
+    token = {
+        "accessToken": payload["access_token"],
+        "expiresAt": _format_time(now + timedelta(seconds=int(payload["expires_in"]))),
+        "refreshToken": payload["refresh_token"],
+        "refreshTokenExpiresIn": _format_time(
+            now + timedelta(seconds=int(payload["refresh_token_expires_in"]))
+        ),
+    }
+    save_token(token)
+    return token_status()
+
+
+def exchange_ticket(ticket: str, service_url: str) -> dict:
+    """Exchange an SSO service ticket for a CIQ token.
+
+    The ticket comes from the browser login flow: signing in at
+    ``sso.garmin.com/sso/signin`` with ``clientId=ConnectIqSdkManager`` and a
+    ``service`` of ``http://localhost:<port>/done`` redirects to that local
+    URL with ``?ticket=ST-...`` appended. The exchange must name the exact
+    same service URL the ticket was issued for.
+    """
+    return _token_request(
+        {
+            "grant_type": "service_ticket",
+            "client_id": CLIENT_ID,
+            "service_ticket": ticket,
+            "service_url": service_url,
+        }
+    )
+
+
+def refresh() -> dict:
+    """Renew the access token with the stored refresh token."""
+    token = load_token()
+    if token is None or not token.get("refreshToken"):
+        raise AuthError("not logged in to Connect IQ — no stored token to refresh")
+    return _token_request(
+        {
+            "grant_type": "refresh_token",
+            "client_id": CLIENT_ID,
+            "refresh_token": token["refreshToken"],
+        }
+    )
+
+
+def access_token() -> str:
+    """Return a valid access token, refreshing first when it is near expiry."""
+    token = load_token()
+    if token is None:
+        raise AuthError(
+            "not logged in to Connect IQ — run `garmin ciq auth exchange` "
+            "with a service ticket from the SDK Manager login flow"
+        )
+    expires = _parse_time(token.get("expiresAt"))
+    if expires is None or expires < datetime.now(timezone.utc) + timedelta(days=1):
+        refresh()
+        token = load_token()
+    return token["accessToken"]
+
+
+# --------------------------------------------------------------------------
+# Devices (api.gcs.garmin.com)
+# --------------------------------------------------------------------------
+
+
+def _api_get(url: str) -> requests.Response:
+    try:
+        resp = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {access_token()}"},
+            timeout=_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise ApiError(f"CIQ API request failed: {exc}") from exc
+    if resp.status_code == 401:
+        raise AuthError("CIQ token rejected (401) — log in again with `garmin ciq auth exchange`")
+    if resp.status_code != 200:
+        raise ApiError(f"CIQ API returned HTTP {resp.status_code} for {url}")
+    return resp
+
+
+def list_devices() -> list[dict]:
+    """All downloadable device definitions, deduped by product id.
+
+    The API returns one row per part number; several part numbers can share
+    one product id (``name``). Rows without a CIQ info file are not
+    downloadable and are dropped. Output uses snake_case keys.
+    """
+    payload = _api_get(DEVICES_URL).json()
+    by_name: dict[str, dict] = {}
+    for row in payload:
+        if not row.get("ciqInfoFileExists"):
+            continue
+        name = row["name"]
+        entry = by_name.setdefault(
+            name,
+            {
+                "name": name,
+                "display_name": row.get("displayName"),
+                "group": row.get("group"),
+                "part_numbers": [],
+                "last_update_time": row.get("lastUpdateTime"),
+                "upcoming": bool(row.get("upcoming")),
+            },
+        )
+        entry["part_numbers"].append(row["partNumber"])
+        previous = entry.get("_latest") or ""
+        if (row.get("lastUpdateTime") or "") > previous:
+            entry["_latest"] = row["lastUpdateTime"]
+            entry["last_update_time"] = row.get("lastUpdateTime")
+    devices = []
+    for entry in by_name.values():
+        entry.pop("_latest", None)
+        entry["installed"] = (DEVICES_DIR / entry["name"]).is_dir()
+        devices.append(entry)
+    devices.sort(key=lambda d: d["name"])
+    return devices
+
+
+def _extract_zip(data: bytes, dest: Path) -> int:
+    """Extract *data* (a zip archive) under *dest*, guarding zip-slip."""
+    dest.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for member in archive.infolist():
+            target = (dest / member.filename).resolve()
+            if not str(target).startswith(str(dest.resolve())):
+                raise ApiError(f"unsafe path in device archive: {member.filename}")
+            archive.extract(member, dest)
+            if not member.is_dir():
+                count += 1
+    return count
+
+
+def download_device(name: str, *, force: bool = False) -> dict:
+    """Download one product's device definition into ``Devices/<name>/``."""
+    devices = {d["name"]: d for d in list_devices()}
+    device = devices.get(name)
+    if device is None:
+        raise UsageError(f"unknown Connect IQ device: {name}")
+    dest = DEVICES_DIR / name
+    if dest.is_dir() and not force:
+        return {"name": name, "status": "already_present", "path": str(dest)}
+    total_files = 0
+    for part_number in device["part_numbers"]:
+        resp = _api_get(DEVICE_DOWNLOAD_URL.format(part_number=part_number))
+        total_files += _extract_zip(resp.content, dest)
+    return {
+        "name": name,
+        "status": "downloaded",
+        "part_numbers": device["part_numbers"],
+        "files": total_files,
+        "path": str(dest),
+    }
+
+
+def manifest_product_ids(manifest_path: str) -> list[str]:
+    """Product ids declared in a Connect IQ ``manifest.xml``."""
+    try:
+        tree = ElementTree.parse(manifest_path)
+    except (OSError, ElementTree.ParseError) as exc:
+        raise UsageError(f"cannot read manifest {manifest_path}: {exc}") from exc
+    ids = []
+    for element in tree.getroot().iter():
+        if element.tag.rsplit("}", 1)[-1] == "product" and element.get("id"):
+            ids.append(element.get("id"))
+    if not ids:
+        raise UsageError(f"no product ids found in manifest {manifest_path}")
+    return ids
+
+
+# --------------------------------------------------------------------------
+# SDKs (developer.garmin.com, public)
+# --------------------------------------------------------------------------
+
+
+def _sdk_folder_name(filename: str) -> str:
+    return filename.removesuffix(".zip")
+
+
+def list_sdks() -> list[dict]:
+    try:
+        resp = requests.get(SDKS_URL, timeout=_TIMEOUT)
+    except requests.RequestException as exc:
+        raise ApiError(f"SDK index request failed: {exc}") from exc
+    if resp.status_code != 200:
+        raise ApiError(f"SDK index returned HTTP {resp.status_code}")
+    current = current_sdk_version()
+    sdks = []
+    for row in resp.json():
+        filename = row.get("linux") or ""
+        folder = SDKS_DIR / _sdk_folder_name(filename) if filename else None
+        sdks.append(
+            {
+                "version": row.get("version"),
+                "title": row.get("title"),
+                "release": row.get("release"),
+                "installed": bool(folder and folder.is_dir()),
+                "current": row.get("version") == current,
+            }
+        )
+    return sdks
+
+
+def current_sdk_version() -> str | None:
+    try:
+        raw = CURRENT_SDK_PATH.read_text().strip().strip('"')
+    except OSError:
+        return None
+    folder = raw.rstrip("/").rsplit("/", 1)[-1]
+    parts = folder.split("-")
+    for part in parts:
+        if part and part[0].isdigit() and "." in part:
+            return part
+    return None
+
+
+def download_sdk(version: str, *, set_current: bool = False) -> dict:
+    try:
+        resp = requests.get(SDKS_URL, timeout=_TIMEOUT)
+        resp.raise_for_status()
+        index = resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise ApiError(f"SDK index request failed: {exc}") from exc
+    match = next((row for row in index if row.get("version") == version), None)
+    if match is None:
+        raise UsageError(f"unknown Connect IQ SDK version: {version}")
+    filename = match.get("linux")
+    if not filename:
+        raise UsageError(f"SDK {version} has no Linux build")
+    folder = SDKS_DIR / _sdk_folder_name(filename)
+    if folder.is_dir():
+        result = {"version": version, "status": "already_present", "path": str(folder)}
+    else:
+        try:
+            archive = requests.get(SDK_DOWNLOAD_BASE + filename, timeout=300)
+            archive.raise_for_status()
+        except requests.RequestException as exc:
+            raise ApiError(f"SDK download failed: {exc}") from exc
+        files = _extract_zip(archive.content, folder)
+        result = {
+            "version": version,
+            "status": "downloaded",
+            "files": files,
+            "path": str(folder),
+        }
+    if set_current:
+        CURRENT_SDK_PATH.write_text(f"{folder}/")
+        result["current"] = True
+    return result
