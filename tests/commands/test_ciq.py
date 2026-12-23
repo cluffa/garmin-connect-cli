@@ -74,6 +74,9 @@ def ciq_home(tmp_path, monkeypatch):
     monkeypatch.setattr(ciq, "DEVICES_DIR", root / "Devices")
     monkeypatch.setattr(ciq, "SDKS_DIR", root / "Sdks")
     monkeypatch.setattr(ciq, "CURRENT_SDK_PATH", root / "current-sdk.cfg")
+    monkeypatch.setattr(ciq, "PORTAL_COOKIE_PATH", root / "portal_cookie.txt")
+    monkeypatch.setattr(ciq, "_developer_id_cache", None)
+    monkeypatch.delenv(ciq.PORTAL_COOKIE_ENV, raising=False)
     return root
 
 
@@ -188,6 +191,190 @@ def test_manifest_product_ids(tmp_path):
         "</iq:products></iq:application></manifest>"
     )
     assert ciq.manifest_product_ids(str(manifest)) == ["fenix8solar51mm", "venu4"]
+
+
+PORTAL_MANIFEST_ID = "12345678-1234-1234-1234-1234567890ab"
+
+
+def _iq_bytes(manifest_id=PORTAL_MANIFEST_ID) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "manifest.xml",
+            '<iq:manifest xmlns:iq="http://www.garmin.com/xml/connectiq" version="3">'
+            f'<iq:application id="{manifest_id}" type="watch-app"/></iq:manifest>',
+        )
+        archive.writestr("fenix8solar51mm.prg", b"\x00\x01")
+    return buffer.getvalue()
+
+
+def _portal_response(payload) -> FakeResponse:
+    return FakeResponse(payload, content=json.dumps(payload).encode())
+
+
+class FakePortal:
+    """Routes requests.request calls the way the developer portal would."""
+
+    def __init__(self, *, signature_ok=True):
+        self.calls = []
+        self.signature_ok = signature_ok
+        self.published_version = None
+
+    def __call__(self, method, url, headers=None, timeout=None, params=None, files=None, json=None):
+        self.calls.append((method, url))
+        assert headers["Cookie"] == "session=COOKIE-PLACEHOLDER"
+        if url.endswith("/developers"):
+            return _portal_response({"id": "dev-1"})
+        if url.endswith("/developers/dev-1/apps"):
+            return _portal_response(
+                [{"appId": "app-1", "localizedAppName": "Muse", "status": "BETA"}]
+            )
+        if url.endswith("/apps/app-1/metadata"):
+            version = self.published_version or "1.0.1"
+            return _portal_response(
+                {
+                    "externalAppVersion": version,
+                    "appIqFileInfoResult": {
+                        "manifestAppId": PORTAL_MANIFEST_ID,
+                        "compatibleDevices": [{"id": "a"}, {"id": "b"}],
+                    },
+                }
+            )
+        if url.endswith("/iqFiles/validate"):
+            assert files["appBinaryFile"][0] == "Muse.iq"
+            return _portal_response(
+                {
+                    "tempFileId": "tmp-1",
+                    "iqFileInfoResult": {
+                        "signatureCheckSuccessFul": self.signature_ok,
+                        "manifestAppId": PORTAL_MANIFEST_ID,
+                        "compatibleDevices": [{"id": "a"}, {"id": "b"}],
+                    },
+                }
+            )
+        if url.endswith("/apps/app-1/version"):
+            self.published_version = json["appVersion"]
+            assert json["tempFileId"] == "tmp-1"
+            return _portal_response({})
+        raise AssertionError(f"unexpected portal URL: {url}")
+
+
+def _store_portal_cookie(root):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "portal_cookie.txt").write_text("session=COOKIE-PLACEHOLDER")
+
+
+def test_portal_set_cookie_reduces_and_never_prints(ciq_home, monkeypatch):
+    result = runner.invoke(
+        app,
+        [
+            "ciq",
+            "portal",
+            "set-cookie",
+            "--cookie",
+            "foo=1; session=COOKIE-PLACEHOLDER; bar=2",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "COOKIE-PLACEHOLDER" not in result.stdout
+    assert (ciq_home / "portal_cookie.txt").read_text() == "session=COOKIE-PLACEHOLDER"
+
+    monkeypatch.setattr(ciq.requests, "request", FakePortal())
+    status = runner.invoke(app, ["ciq", "portal", "status"])
+    data = json.loads(status.stdout)["data"]
+    assert data["cookie_configured"] is True
+    assert data["cookie_source"] == "file"
+    assert data["live_check"] == "ok"
+    assert data["apps"] == 1
+
+    cleared = runner.invoke(app, ["ciq", "portal", "clear-cookie"])
+    assert json.loads(cleared.stdout)["data"] == {"cleared": True}
+    assert not (ciq_home / "portal_cookie.txt").exists()
+
+
+def test_portal_upload_requires_cookie(ciq_home, tmp_path):
+    iq = tmp_path / "Muse.iq"
+    iq.write_bytes(_iq_bytes())
+    result = runner.invoke(
+        app, ["ciq", "portal", "upload", "--iq", str(iq), "--version", "1.1.0", "--app", "Muse"]
+    )
+    assert result.exit_code != 0
+
+
+def test_portal_upload_happy_path(ciq_home, monkeypatch, tmp_path):
+    _store_portal_cookie(ciq_home)
+    portal = FakePortal()
+    monkeypatch.setattr(ciq.requests, "request", portal)
+    iq = tmp_path / "Muse.iq"
+    iq.write_bytes(_iq_bytes())
+
+    result = runner.invoke(
+        app, ["ciq", "portal", "upload", "--iq", str(iq), "--version", "1.1.0", "--app", "Muse"]
+    )
+    assert result.exit_code == 0, result.stdout
+    data = json.loads(result.stdout)["data"]
+    assert data["published"] is True
+    assert data["live_version_before"] == "1.0.1"
+    assert data["live_version_after"] == "1.1.0"
+    assert data["device_count"] == 2
+    # Validation must happen before the version POST.
+    urls = [url for _, url in portal.calls]
+    assert urls.index(next(u for u in urls if "validate" in u)) < urls.index(
+        next(u for u in urls if u.endswith("/version"))
+    )
+
+
+def test_portal_upload_dry_run_does_not_publish(ciq_home, monkeypatch, tmp_path):
+    _store_portal_cookie(ciq_home)
+    portal = FakePortal()
+    monkeypatch.setattr(ciq.requests, "request", portal)
+    iq = tmp_path / "Muse.iq"
+    iq.write_bytes(_iq_bytes())
+
+    result = runner.invoke(
+        app,
+        [
+            "ciq",
+            "portal",
+            "upload",
+            "--iq",
+            str(iq),
+            "--version",
+            "1.1.0",
+            "--app-id",
+            "app-1",
+            "--dry-run",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    data = json.loads(result.stdout)["data"]
+    assert data["validated"] is True
+    assert data["published"] is False
+    assert not any(url.endswith("/version") for _, url in portal.calls)
+
+
+def test_portal_upload_signature_failure_blocks_publish(ciq_home, monkeypatch, tmp_path):
+    _store_portal_cookie(ciq_home)
+    portal = FakePortal(signature_ok=False)
+    monkeypatch.setattr(ciq.requests, "request", portal)
+    iq = tmp_path / "Muse.iq"
+    iq.write_bytes(_iq_bytes())
+
+    result = runner.invoke(
+        app, ["ciq", "portal", "upload", "--iq", str(iq), "--version", "1.1.0", "--app", "Muse"]
+    )
+    assert result.exit_code != 0
+    assert not any(url.endswith("/version") for _, url in portal.calls)
+
+
+def test_portal_apps_lists(ciq_home, monkeypatch):
+    _store_portal_cookie(ciq_home)
+    monkeypatch.setattr(ciq.requests, "request", FakePortal())
+    result = runner.invoke(app, ["ciq", "portal", "apps"])
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)["data"]
+    assert data["count"] == 1
+    assert data["apps"][0] == {"app_id": "app-1", "name": "Muse", "status": "BETA"}
 
 
 def test_sdks_list_marks_installed(ciq_home, monkeypatch):

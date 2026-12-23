@@ -219,13 +219,14 @@ wheels = [
 
 [[package]]
 name = "garmin-cli"
-version = "0.5.0"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "garmin-fit-sdk" },
     { name = "garminconnect" },
     { name = "pydantic" },
     { name = "python-toon" },
+    { name = "requests" },
     { name = "typer" },
 ]
 
@@ -240,6 +241,7 @@ requires-dist = [
     { name = "garminconnect", specifier = ">=0.3.16" },
     { name = "pydantic", specifier = ">=2" },
     { name = "python-toon" },
+    { name = "requests" },
     { name = "typer" },
 ]
 

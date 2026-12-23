@@ -241,8 +241,15 @@ deliberately.
 Talks to Garmin's Connect IQ *developer* services (SDK Manager auth,
 device definitions, SDK releases) — separate from the Connect APIs above.
 The token file is shared with the SDK Manager:
-`~/.Garmin/ConnectIQ/token.json`. App upload/publishing is not covered;
-that still goes through the developer dashboard web form.
+`~/.Garmin/ConnectIQ/token.json`.
+
+The `ciq portal` subgroup covers the developer *portal*
+(apps.garmin.com) — listing store apps and publishing new versions
+headlessly. Garmin issues no API token for the portal, so it uses the
+portal's own session-cookie endpoints: a third Garmin credential,
+stored at `~/.Garmin/ConnectIQ/portal_cookie.txt` (or the
+`CIQ_PORTAL_COOKIES` env var). The `session` cookie is harvested from a
+signed-in browser session and lasts ~15 days.
 
 | Command | Description |
 |---------|-------------|
@@ -254,6 +261,11 @@ that still goes through the developer dashboard web form.
 | `ciq device-download --manifest manifest.xml` | Download every product a manifest declares |
 | `ciq sdks` | List SDK releases, marking installed/current |
 | `ciq sdk-download <version> [--set-current]` | Download an SDK into `~/.Garmin/ConnectIQ/Sdks/` |
+| `ciq portal status` | Portal cookie state plus a live developer/apps check |
+| `ciq portal set-cookie` | Store the portal `session` cookie (secure prompt, never printed) |
+| `ciq portal clear-cookie` | Delete the stored portal cookie |
+| `ciq portal apps` | List the developer's store apps |
+| `ciq portal upload --iq <file> --version <x.y.z> (--app <title> \| --app-id <id>) [--dry-run]` | Validate and publish a new app version through the portal |
 
 ### `api` — Raw Connect API access
 
